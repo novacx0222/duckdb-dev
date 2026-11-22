@@ -115,17 +115,23 @@ optional_ptr<const MPFPlanNode> JoinOrderOptimizer::ChooseMPFPlan(bool reorderab
 		return nullptr;
 	}
 	Printer::Print(query->ToString());
-	enumerator = make_uniq<MPFPlanEnumerator>(*query, MPFQuery::GetPlanner(context));
+	enumerator = make_uniq<MPFPlanEnumerator>(*query, MPFQuery::GetPlanner(context), MPFCostOptions::Get(context));
 	if (!enumerator->Solve(reason)) {
 		Printer::Print("[mpf] not enumerated: " + reason);
 		return nullptr;
 	}
 	const auto forced_plan = MPFQuery::GetForcedPlan(context);
 	Printer::Print(enumerator->ToString(forced_plan));
-	if (forced_plan < 0 || idx_t(forced_plan) >= enumerator->Plans().size()) {
+	auto &plans = enumerator->Plans();
+	if (forced_plan < 0 && enumerator->CostOptions().mode == MPFCostMode::CHOOSE && !plans.empty()) {
+		const auto cheapest = enumerator->Cheapest();
+		Printer::Print("[mpf] chosen by cost: plan " + to_string(cheapest));
+		return plans[cheapest].get();
+	}
+	if (forced_plan < 0 || idx_t(forced_plan) >= plans.size()) {
 		return nullptr;
 	}
-	return enumerator->Plans()[idx_t(forced_plan)].get();
+	return plans[idx_t(forced_plan)].get();
 }
 
 void JoinOrderOptimizer::AddMaterializedCTEStats(idx_t index, RelationStats &&stats) {

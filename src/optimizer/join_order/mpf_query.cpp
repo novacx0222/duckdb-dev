@@ -349,6 +349,35 @@ static void AddUniqueKeys(ClientContext &context, const MPFHints &hints, const L
 	}
 }
 
+//! The rows of a relation and the distinct values of its variables, for the cost
+//! model. A column without a distinct count (no HLL) counts as all different.
+static void AddStatistics(const SingleJoinRelation &relation_info, idx_t relation_id, MPFQuery &query) {
+	auto &stats = relation_info.stats;
+	auto &relation = query.relations[relation_id];
+	relation.cardinality = MaxValue<double>(double(stats.cardinality), 1);
+	auto get = FindBaseTable(relation_info.op);
+	for (auto &variable : relation.variables) {
+		double distinct_count = relation.cardinality;
+		for (auto &column : query.variables[variable].columns) {
+			if (column.relation_id != relation_id) {
+				continue;
+			}
+			// The distinct counts of a table follow its column ids, and those of a
+			// projection or an aggregate their columns
+			auto index = column.binding.column_index;
+			if (get && !get->projection_ids.empty()) {
+				index = index < get->projection_ids.size() ? get->projection_ids[index]
+				                                           : stats.column_distinct_count.size();
+			}
+			if (index < stats.column_distinct_count.size()) {
+				distinct_count =
+				    MinValue<double>(double(stats.column_distinct_count[index].distinct_count), distinct_count);
+			}
+		}
+		relation.distinct_counts.push_back(MaxValue<double>(distinct_count, 1));
+	}
+}
+
 unique_ptr<MPFQuery> MPFQuery::TryBuild(const LogicalAggregate &aggregate, QueryGraphManager &query_graph_manager,
                                         const MPFHints &hints, string &reason) {
 	vector<reference<const BoundColumnRefExpression>> factors;
@@ -416,6 +445,9 @@ unique_ptr<MPFQuery> MPFQuery::TryBuild(const LogicalAggregate &aggregate, Query
 		for (idx_t i = 0; i < relations.size(); i++) {
 			AddUniqueKeys(query_graph_manager.context, hints, relations[i]->op, i, *query);
 		}
+	}
+	for (idx_t i = 0; i < relations.size(); i++) {
+		AddStatistics(*relations[i], i, *query);
 	}
 	return query;
 }

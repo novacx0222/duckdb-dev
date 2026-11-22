@@ -1,7 +1,11 @@
 #include "duckdb/optimizer/join_order/mpf_plan_enumerator.hpp"
 
 #include "duckdb/common/algorithm.hpp"
+#include "duckdb/common/map.hpp"
+#include "duckdb/common/pair.hpp"
 #include "duckdb/common/string_util.hpp"
+
+#include <cmath>
 
 namespace duckdb {
 
@@ -23,14 +27,15 @@ static idx_t MPFSetSize(mpf_set_t set) {
 	return size;
 }
 
-MPFPlanEnumerator::MPFPlanEnumerator(const MPFQuery &query, MPFPlannerType planner) : query(query), planner(planner) {
+MPFPlanEnumerator::MPFPlanEnumerator(const MPFQuery &query, MPFPlannerType planner, MPFCostOptions cost_options)
+    : query(query), planner(planner), cost_options(std::move(cost_options)) {
 }
 
 const MPFPlanNode &MPFPlanEnumerator::AddNode(MPFPlanNodeType type, mpf_set_t relations, mpf_set_t output_variables,
                                               idx_t value_columns, idx_t matmul_regions,
                                               optional_ptr<const MPFPlanNode> left,
                                               optional_ptr<const MPFPlanNode> right, string description,
-                                              vector<mpf_set_t> unique_keys) {
+                                              vector<mpf_set_t> unique_keys, bool is_matmul) {
 	mpf_set_t future_variables = 0;
 	for (idx_t i = 0; i < relation_variables.size(); i++) {
 		if (!(relations & MPFSetOf(i))) {
@@ -48,6 +53,8 @@ const MPFPlanNode &MPFPlanEnumerator::AddNode(MPFPlanNodeType type, mpf_set_t re
 	node->left = left;
 	node->right = right;
 	node->description = std::move(description);
+	node->is_matmul = is_matmul;
+	Estimate(*node);
 	nodes.push_back(std::move(node));
 	return *nodes.back();
 }
@@ -185,7 +192,7 @@ const MPFPlanNode &MPFPlanEnumerator::AddAggregate(const MPFPlanNode &child) {
 	return AddNode(MPFPlanNodeType::AGGREGATE, child.relations, child.required_variables, 1,
 	               input.get().matmul_regions + (is_matmul ? 1 : 0), input.get(), nullptr,
 	               "A" + VariablesToString(child.required_variables) + "(" + input.get().description + ")",
-	               query.has_hints ? vector<mpf_set_t> {child.required_variables} : vector<mpf_set_t>());
+	               query.has_hints ? vector<mpf_set_t> {child.required_variables} : vector<mpf_set_t>(), is_matmul);
 }
 
 const MPFPlanNode &MPFPlanEnumerator::AddAggregateOrOmit(const MPFPlanNode &child) {
@@ -214,6 +221,228 @@ void MPFPlanEnumerator::Keep(vector<reference<const MPFPlanNode>> &set_plans, co
 	if (node.relations != all_relations && CanPushDownAggregate(node)) {
 		set_plans.push_back(AddAggregateOrOmit(node));
 	}
+}
+
+//===--------------------------------------------------------------------===//
+// Estimates and costs
+//===--------------------------------------------------------------------===//
+//! The distinct tuples of n rows drawn evenly from `combinations` values
+static double MPFDistinctOfDraws(double combinations, double rows) {
+	const auto draws_per_value = rows / combinations;
+	if (!(draws_per_value > 1e-9)) {
+		return rows;
+	}
+	return combinations * -std::expm1(-draws_per_value);
+}
+
+static constexpr double MPF_MILLION = 1e6;
+
+double MPFPlanEnumerator::DistinctCount(const MPFPlanNode &node, idx_t variable) const {
+	double distinct_count = node.rows;
+	if (variable >= query.variables.size()) {
+		// The row numbers of a relation
+		distinct_count = query.relations[variable - query.variables.size()].cardinality;
+	} else {
+		// Every relation with the variable keeps only the values that it has
+		for (idx_t i = 0; i < relation_distinct_counts.size(); i++) {
+			if ((node.relations & MPFSetOf(i)) && relation_distinct_counts[i][variable] > 0) {
+				distinct_count = MinValue(distinct_count, relation_distinct_counts[i][variable]);
+			}
+		}
+	}
+	return MaxValue<double>(MinValue(distinct_count, node.rows), 1);
+}
+
+double MPFPlanEnumerator::DistinctTuples(const MPFPlanNode &node, mpf_set_t variables) const {
+	if (!variables) {
+		return 1;
+	}
+	if (HasUniqueKeyIn(node, variables)) {
+		return node.rows;
+	}
+	double combinations = 1;
+	for (auto set = variables; set; set &= set - 1) {
+		combinations *= DistinctCount(node, idx_t(__builtin_ctzll(set)));
+	}
+	if (MPFSetSize(variables) == 1) {
+		return combinations;
+	}
+	double result;
+	switch (node.type) {
+	case MPFPlanNodeType::PROJECT:
+	case MPFPlanNodeType::OMITTED_AGGREGATE:
+		result = DistinctTuples(*node.left, variables);
+		break;
+	case MPFPlanNodeType::AGGREGATE:
+		// The groups are the distinct tuples of the input on them
+		result = variables == node.output_variables ? node.rows : DistinctTuples(*node.left, variables);
+		break;
+	case MPFPlanNodeType::JOIN: {
+		auto &left = *node.left;
+		auto &right = *node.right;
+		const auto join_variables = left.output_variables & right.output_variables;
+		if (join_variables & ~variables) {
+			// A join variable is projected out: as if the rows were drawn evenly
+			result = MPFDistinctOfDraws(combinations, node.rows);
+			break;
+		}
+		// Like the rows of the join, on the tuples of each side
+		result = DistinctTuples(left, variables & left.output_variables) *
+		         DistinctTuples(right, variables & right.output_variables);
+		for (auto set = join_variables; set; set &= set - 1) {
+			const auto variable = idx_t(__builtin_ctzll(set));
+			result /= MaxValue(DistinctCount(left, variable), DistinctCount(right, variable));
+		}
+		break;
+	}
+	default:
+		result = MPFDistinctOfDraws(combinations, node.rows);
+		break;
+	}
+	return MaxValue<double>(MinValue(MinValue(result, combinations), node.rows), 1);
+}
+
+void MPFPlanEnumerator::Estimate(MPFPlanNode &node) const {
+	switch (node.type) {
+	case MPFPlanNodeType::SCAN:
+		node.rows = query.relations[idx_t(__builtin_ctzll(node.relations))].cardinality;
+		break;
+	case MPFPlanNodeType::JOIN: {
+		auto &left = *node.left;
+		auto &right = *node.right;
+		double rows = left.rows * right.rows;
+		for (auto set = left.output_variables & right.output_variables; set; set &= set - 1) {
+			const auto variable = idx_t(__builtin_ctzll(set));
+			rows /= MaxValue(DistinctCount(left, variable), DistinctCount(right, variable));
+		}
+		node.rows = MaxValue<double>(rows, 1);
+		break;
+	}
+	case MPFPlanNodeType::PROJECT:
+	case MPFPlanNodeType::OMITTED_AGGREGATE:
+		node.rows = node.left->rows;
+		break;
+	case MPFPlanNodeType::AGGREGATE:
+		node.rows = DistinctTuples(*node.left, node.output_variables);
+		break;
+	}
+	MPFCostFeatures features {};
+	AddOwnFeatures(node, features);
+	node.cost = cost_options.weights.Cost(features);
+	if (node.is_matmul) {
+		// SPALM runs instead of the join below
+		node.cost += node.left->left->cost + node.left->right->cost;
+	} else {
+		node.cost += (node.left ? node.left->cost : 0) + (node.right ? node.right->cost : 0);
+	}
+}
+
+void MPFPlanEnumerator::AddOwnFeatures(const MPFPlanNode &node, MPFCostFeatures &features) const {
+	auto add = [&](MPFCostFeature feature, double rows) {
+		features[idx_t(feature)] += rows / MPF_MILLION;
+	};
+	switch (node.type) {
+	case MPFPlanNodeType::SCAN:
+		add(MPFCostFeature::SCAN, node.rows);
+		break;
+	case MPFPlanNodeType::PROJECT:
+	case MPFPlanNodeType::OMITTED_AGGREGATE:
+		add(MPFCostFeature::PROJ, node.left->rows);
+		break;
+	case MPFPlanNodeType::JOIN:
+		// The build side of a hash join is the smaller one
+		add(MPFCostFeature::PROBE, MaxValue(node.left->rows, node.right->rows));
+		add(MPFCostFeature::BUILD, MinValue(node.left->rows, node.right->rows));
+		add(MPFCostFeature::JOIN_OUT, node.rows);
+		break;
+	case MPFPlanNodeType::AGGREGATE: {
+		if (!node.is_matmul) {
+			add(MPFCostFeature::GB_IN, node.left->rows);
+			add(MPFCostFeature::GB_OUT, node.rows);
+			break;
+		}
+		// C(row, column) = SUM(A(row, k) * B(k, column)) over the join below
+		auto &join = *node.left;
+		auto &left = *join.left;
+		auto &right = *join.right;
+		const auto join_variable = left.output_variables & right.output_variables;
+		const auto row = node.output_variables & left.output_variables;
+		const auto column = node.output_variables & right.output_variables;
+		const auto cells =
+		    DistinctCount(left, idx_t(__builtin_ctzll(row))) * DistinctCount(right, idx_t(__builtin_ctzll(column)));
+		add(MPFCostFeature::SPALM_IN, left.rows + right.rows);
+		add(MPFCostFeature::DUPS, left.rows - DistinctTuples(left, row | join_variable));
+		add(MPFCostFeature::DUPS, right.rows - DistinctTuples(right, column | join_variable));
+		add(MPFCostFeature::DENSE_OUT, cells);
+		add(MPFCostFeature::SPALM_OUT, node.rows);
+		features[idx_t(MPFCostFeature::N_SPALM)] += 1;
+		add(MPFCostFeature::LIB_PRODUCTS, join.rows);
+		add(MPFCostFeature::LIB_MN, cells);
+		break;
+	}
+	}
+}
+
+void MPFPlanEnumerator::AddPlanFeatures(const MPFPlanNode &node, MPFCostFeatures &features) const {
+	AddOwnFeatures(node, features);
+	if (node.is_matmul) {
+		AddPlanFeatures(*node.left->left, features);
+		AddPlanFeatures(*node.left->right, features);
+		return;
+	}
+	if (node.left) {
+		AddPlanFeatures(*node.left, features);
+	}
+	if (node.right) {
+		AddPlanFeatures(*node.right, features);
+	}
+}
+
+MPFCostFeatures MPFPlanEnumerator::PlanFeatures(const MPFPlanNode &plan) const {
+	MPFCostFeatures features {};
+	AddPlanFeatures(plan, features);
+	return features;
+}
+
+double MPFPlanEnumerator::Rank(const MPFPlanNode &node, bool is_complete) const {
+	return node.cost + (is_complete ? 0 : cost_options.weights.carry * node.rows / MPF_MILLION);
+}
+
+void MPFPlanEnumerator::Prune(vector<reference<const MPFPlanNode>> &set_plans, bool is_complete) {
+	if (!cost_options.Prunes()) {
+		return;
+	}
+	map<pair<mpf_set_t, vector<mpf_set_t>>, vector<reference<const MPFPlanNode>>> classes;
+	for (auto &node : set_plans) {
+		auto keys = node.get().unique_keys;
+		std::sort(keys.begin(), keys.end());
+		classes[make_pair(node.get().output_variables, std::move(keys))].push_back(node);
+	}
+	vector<reference<const MPFPlanNode>> kept;
+	for (auto &entry : classes) {
+		auto &members = entry.second;
+		std::sort(members.begin(), members.end(), [&](const MPFPlanNode &left, const MPFPlanNode &right) {
+			const auto left_rank = Rank(left, is_complete);
+			const auto right_rank = Rank(right, is_complete);
+			return left_rank != right_rank ? left_rank < right_rank : left.description < right.description;
+		});
+		const auto best = Rank(members[0], is_complete);
+		for (idx_t i = 0; i < members.size(); i++) {
+			if (cost_options.top_k > 0 && i >= cost_options.top_k) {
+				break;
+			}
+			if (cost_options.ratio > 0 && best > 0 && Rank(members[i], is_complete) > cost_options.ratio * best) {
+				break;
+			}
+			kept.push_back(members[i]);
+		}
+	}
+	if (!is_complete) {
+		subplans_seen += set_plans.size();
+		subplans_kept += kept.size();
+		subplan_classes += classes.size();
+	}
+	set_plans = std::move(kept);
 }
 
 bool MPFPlanEnumerator::Solve(string &reason) {
@@ -252,6 +481,12 @@ bool MPFPlanEnumerator::Solve(string &reason) {
 			variables |= MPFSetOf(query.variables.size() + i);
 		}
 		relation_variables.push_back(variables);
+		vector<double> distinct_counts(query.variables.size(), 0);
+		for (idx_t v = 0; v < relation.variables.size(); v++) {
+			distinct_counts[relation.variables[v]] =
+			    v < relation.distinct_counts.size() ? relation.distinct_counts[v] : relation.cardinality;
+		}
+		relation_distinct_counts.push_back(std::move(distinct_counts));
 		if (!relation.measures.empty()) {
 			measure_relations |= MPFSetOf(i);
 		}
@@ -300,28 +535,86 @@ bool MPFPlanEnumerator::Solve(string &reason) {
 			}
 			left_others = (left_others - 1) & others;
 		}
+		// The aggregate above a join of all relations decides whether it is a MatMul,
+		// so those joins are compared as complete plans
+		if (set != all_relations) {
+			Prune(set_plans[set], false);
+		}
 	}
 
 	for (auto &plan : set_plans[all_relations]) {
 		plans.push_back(AddAggregate(plan));
 	}
+	complete_plans_seen = plans.size();
+	Prune(plans, true);
 	std::sort(plans.begin(), plans.end(),
 	          [](const MPFPlanNode &left, const MPFPlanNode &right) { return left.description < right.description; });
 	return true;
 }
 
+static string MPFNumber(double value) {
+	return StringUtil::Format("%.4g", value);
+}
+
+idx_t MPFPlanEnumerator::Cheapest() const {
+	idx_t cheapest = 0;
+	for (idx_t i = 1; i < plans.size(); i++) {
+		if (plans[i].get().cost < plans[cheapest].get().cost) {
+			cheapest = i;
+		}
+	}
+	return cheapest;
+}
+
 string MPFPlanEnumerator::ToString(int64_t forced_plan) const {
 	const auto plan_count = plans.size();
 	string result = "[mpf] plans: " + to_string(plan_count);
-	if (forced_plan >= 0 && idx_t(forced_plan) >= plan_count) {
-		return result + ", no plan " + to_string(forced_plan);
+	const auto has_forced_plan = forced_plan < 0 || idx_t(forced_plan) < plan_count;
+	if (!has_forced_plan) {
+		result += ", no plan " + to_string(forced_plan);
+	}
+	if (cost_options.Prunes()) {
+		result += "\n[mpf] pruned with top_k " + to_string(cost_options.top_k) + ", ratio " +
+		          MPFNumber(cost_options.ratio) + ": kept " + to_string(subplans_kept) + " of " +
+		          to_string(subplans_seen) + " subplans in " + to_string(subplan_classes) + " classes, and " +
+		          to_string(plan_count) + " of " + to_string(complete_plans_seen) + " plans";
+	}
+	if (!has_forced_plan) {
+		return result;
+	}
+	const auto report_costs = cost_options.mode != MPFCostMode::OFF;
+	if (report_costs) {
+		result += "\n[mpf] cost weights: " + cost_options.weights.ToString();
+		// What the estimates start from
+		for (idx_t i = 0; i < query.relations.size(); i++) {
+			auto &relation = query.relations[i];
+			result += "\n[mpf] statistics of " + relation_labels[i] + ": rows " + MPFNumber(relation.cardinality);
+			for (idx_t v = 0; v < relation.variables.size(); v++) {
+				result += ", v" + to_string(relation.variables[v]) + " " +
+				          MPFNumber(relation_distinct_counts[i][relation.variables[v]]);
+			}
+		}
 	}
 	for (idx_t i = 0; i < plan_count; i++) {
 		if (forced_plan < 0 || idx_t(forced_plan) == i) {
 			auto &plan = plans[i].get();
 			result += "\n[mpf] plan " + to_string(i) + " (" + to_string(plan.matmul_regions) +
 			          " matmuls): " + plan.description;
+			if (report_costs) {
+				// The features are in millions of rows, as the weights expect
+				const auto features = PlanFeatures(plan);
+				result += "\n[mpf] cost of plan " + to_string(i) + ": " + MPFNumber(plan.cost) + " ms, rows " +
+				          MPFNumber(plan.rows) + ";";
+				for (idx_t f = 0; f < MPF_COST_FEATURES; f++) {
+					result += " " + string(MPFCostWeights::FeatureName(f)) + "=" + MPFNumber(features[f]);
+				}
+			}
 		}
+	}
+	if (report_costs && forced_plan < 0 && plan_count > 0) {
+		const auto cheapest = Cheapest();
+		result +=
+		    "\n[mpf] cheapest: plan " + to_string(cheapest) + " (" + MPFNumber(plans[cheapest].get().cost) + " ms)";
 	}
 	return result;
 }

@@ -57,6 +57,11 @@ struct MPFRelation {
 	//! The keys that hints declare, as indexes into MPFQuery::variables. A key
 	//! only counts if the query joins or groups by all of its columns.
 	vector<vector<idx_t>> unique_keys;
+	//! For the cost model, from the statistics of the join order optimizer: the rows
+	//! after the filters of the relation, and the distinct values of each variable
+	//! (same order as `variables`, at most the rows)
+	double cardinality = 1;
+	vector<double> distinct_counts;
 };
 
 //! SELECT <groups>, SUM(m1 * ... * mn) over inner equi-joins of relations
