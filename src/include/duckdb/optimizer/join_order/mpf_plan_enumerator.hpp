@@ -53,6 +53,9 @@ struct MPFPlanNode {
 	//! Estimated ms of the subplan: its operators, see MPFCostWeights. A MatMul
 	//! replaces the hash join below it, so that join counts only its sides.
 	double cost = 0;
+	//! The kernel that the cost of a MatMul assumes, with SET mpf_kernel_cost; NONE
+	//! otherwise. Only the ranking uses it: the library chooses its kernel itself.
+	MPFKernel kernel = MPFKernel::NONE;
 };
 
 //! Enumerates all plans of an MPF query, based on "Including Group-By in Query
@@ -116,6 +119,12 @@ private:
 	void Estimate(MPFPlanNode &node) const;
 	//! What the operator of the node does, without its children
 	void AddOwnFeatures(const MPFPlanNode &node, MPFCostFeatures &features) const;
+	//! M * N of the dense result of a MatMul
+	double MatMulCells(const MPFPlanNode &node) const;
+	//! What the kernel time of a MatMul depends on
+	MPFKernelFeatures KernelFeatures(const MPFPlanNode &node) const;
+	//! One line per MatMul of the plan, from the root down: the cost of each kernel model
+	void KernelsToString(const MPFPlanNode &node, idx_t plan, idx_t &matmul, string &result) const;
 	void AddPlanFeatures(const MPFPlanNode &node, MPFCostFeatures &features) const;
 	//! The cost, and what a parent pays at least for the rows (not for a complete plan)
 	double Rank(const MPFPlanNode &node, bool is_complete) const;

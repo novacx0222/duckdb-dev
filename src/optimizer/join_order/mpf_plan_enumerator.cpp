@@ -328,7 +328,14 @@ void MPFPlanEnumerator::Estimate(MPFPlanNode &node) const {
 	}
 	MPFCostFeatures features {};
 	AddOwnFeatures(node, features);
-	node.cost = cost_options.weights.Cost(features);
+	const auto kernel_models = cost_options.HasKernelModels();
+	node.cost = cost_options.weights.Cost(features, kernel_models);
+	if (node.is_matmul && kernel_models) {
+		// The model of the kernel in place of dense_out, spalm_out, lib_products and lib_mn
+		const auto kernel_features = KernelFeatures(node);
+		node.kernel = cost_options.ChooseKernel(kernel_features);
+		node.cost += cost_options.weights.KernelCost(node.kernel, kernel_features);
+	}
 	if (node.is_matmul) {
 		// SPALM runs instead of the join below
 		node.cost += node.left->left->cost + node.left->right->cost;
@@ -368,8 +375,7 @@ void MPFPlanEnumerator::AddOwnFeatures(const MPFPlanNode &node, MPFCostFeatures 
 		const auto join_variable = left.output_variables & right.output_variables;
 		const auto row = node.output_variables & left.output_variables;
 		const auto column = node.output_variables & right.output_variables;
-		const auto cells =
-		    DistinctCount(left, idx_t(__builtin_ctzll(row))) * DistinctCount(right, idx_t(__builtin_ctzll(column)));
+		const auto cells = MatMulCells(node);
 		add(MPFCostFeature::SPALM_IN, left.rows + right.rows);
 		add(MPFCostFeature::DUPS, left.rows - DistinctTuples(left, row | join_variable));
 		add(MPFCostFeature::DUPS, right.rows - DistinctTuples(right, column | join_variable));
@@ -381,6 +387,27 @@ void MPFPlanEnumerator::AddOwnFeatures(const MPFPlanNode &node, MPFCostFeatures 
 		break;
 	}
 	}
+}
+
+double MPFPlanEnumerator::MatMulCells(const MPFPlanNode &node) const {
+	D_ASSERT(node.is_matmul);
+	auto &left = *node.left->left;
+	auto &right = *node.left->right;
+	const auto row = node.output_variables & left.output_variables;
+	const auto column = node.output_variables & right.output_variables;
+	return DistinctCount(left, idx_t(__builtin_ctzll(row))) * DistinctCount(right, idx_t(__builtin_ctzll(column)));
+}
+
+MPFKernelFeatures MPFPlanEnumerator::KernelFeatures(const MPFPlanNode &node) const {
+	D_ASSERT(node.is_matmul);
+	auto &join = *node.left;
+	MPFKernelFeatures features {};
+	features[idx_t(MPFKernelFeature::PRODUCTS)] = join.rows / MPF_MILLION;
+	features[idx_t(MPFKernelFeature::MN)] = MatMulCells(node) / MPF_MILLION;
+	features[idx_t(MPFKernelFeature::NNZ)] = node.rows / MPF_MILLION;
+	features[idx_t(MPFKernelFeature::INPUT)] = (join.left->rows + join.right->rows) / MPF_MILLION;
+	features[idx_t(MPFKernelFeature::CALL)] = 1;
+	return features;
 }
 
 void MPFPlanEnumerator::AddPlanFeatures(const MPFPlanNode &node, MPFCostFeatures &features) const {
@@ -556,6 +583,31 @@ static string MPFNumber(double value) {
 	return StringUtil::Format("%.4g", value);
 }
 
+void MPFPlanEnumerator::KernelsToString(const MPFPlanNode &node, idx_t plan, idx_t &matmul, string &result) const {
+	if (node.is_matmul) {
+		const auto features = KernelFeatures(node);
+		result += "\n[mpf] kernel of plan " + to_string(plan) + ", matmul " + to_string(matmul++) + " A" +
+		          VariablesToString(node.output_variables) + ":";
+		for (idx_t k = 0; k < MPF_KERNELS; k++) {
+			result += string(k ? "," : "") + " " + MPFCostWeights::KernelName(MPFKernel(k)) + " " +
+			          MPFNumber(cost_options.weights.KernelCost(MPFKernel(k), features)) + " ms";
+		}
+		result += " -> " + string(MPFCostWeights::KernelName(node.kernel)) + ";";
+		for (idx_t f = 0; f < MPF_KERNEL_FEATURES; f++) {
+			result += " " + string(MPFCostWeights::KernelFeatureName(f)) + "=" + MPFNumber(features[f]);
+		}
+		KernelsToString(*node.left->left, plan, matmul, result);
+		KernelsToString(*node.left->right, plan, matmul, result);
+		return;
+	}
+	if (node.left) {
+		KernelsToString(*node.left, plan, matmul, result);
+	}
+	if (node.right) {
+		KernelsToString(*node.right, plan, matmul, result);
+	}
+}
+
 idx_t MPFPlanEnumerator::Cheapest() const {
 	idx_t cheapest = 0;
 	for (idx_t i = 1; i < plans.size(); i++) {
@@ -584,7 +636,12 @@ string MPFPlanEnumerator::ToString(int64_t forced_plan) const {
 	}
 	const auto report_costs = cost_options.mode != MPFCostMode::OFF;
 	if (report_costs) {
-		result += "\n[mpf] cost weights: " + cost_options.weights.ToString();
+		result += "\n[mpf] cost weights: " + cost_options.weights.ToString(cost_options.HasKernelModels());
+		if (cost_options.HasKernelModels()) {
+			result += "\n[mpf] kernel cost: " + string(MPFCostOptions::KernelCostName(cost_options.kernel_cost)) +
+			          " (a model per kernel in place of dense_out, spalm_out, lib_products and lib_mn; "
+			          "the library still chooses the kernel that runs)";
+		}
 		// What the estimates start from
 		for (idx_t i = 0; i < query.relations.size(); i++) {
 			auto &relation = query.relations[i];
@@ -607,6 +664,10 @@ string MPFPlanEnumerator::ToString(int64_t forced_plan) const {
 				          MPFNumber(plan.rows) + ";";
 				for (idx_t f = 0; f < MPF_COST_FEATURES; f++) {
 					result += " " + string(MPFCostWeights::FeatureName(f)) + "=" + MPFNumber(features[f]);
+				}
+				if (cost_options.HasKernelModels()) {
+					idx_t matmul = 0;
+					KernelsToString(plan, i, matmul, result);
 				}
 			}
 		}
