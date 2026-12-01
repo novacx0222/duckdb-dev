@@ -27,8 +27,9 @@ static idx_t MPFSetSize(mpf_set_t set) {
 	return size;
 }
 
-MPFPlanEnumerator::MPFPlanEnumerator(const MPFQuery &query, MPFPlannerType planner, MPFCostOptions cost_options)
-    : query(query), planner(planner), cost_options(std::move(cost_options)) {
+MPFPlanEnumerator::MPFPlanEnumerator(const MPFQuery &query, MPFPlannerType planner, MPFCostOptions cost_options,
+                                     unique_ptr<MPFDataStats> data_stats)
+    : query(query), planner(planner), cost_options(std::move(cost_options)), data_stats(std::move(data_stats)) {
 }
 
 const MPFPlanNode &MPFPlanEnumerator::AddNode(MPFPlanNodeType type, mpf_set_t relations, mpf_set_t output_variables,
@@ -302,7 +303,7 @@ double MPFPlanEnumerator::DistinctTuples(const MPFPlanNode &node, mpf_set_t vari
 	return MaxValue<double>(MinValue(MinValue(result, combinations), node.rows), 1);
 }
 
-void MPFPlanEnumerator::Estimate(MPFPlanNode &node) const {
+void MPFPlanEnumerator::EstimateRows(MPFPlanNode &node) const {
 	switch (node.type) {
 	case MPFPlanNodeType::SCAN:
 		node.rows = query.relations[idx_t(__builtin_ctzll(node.relations))].cardinality;
@@ -325,6 +326,14 @@ void MPFPlanEnumerator::Estimate(MPFPlanNode &node) const {
 	case MPFPlanNodeType::AGGREGATE:
 		node.rows = DistinctTuples(*node.left, node.output_variables);
 		break;
+	}
+}
+
+void MPFPlanEnumerator::Estimate(MPFPlanNode &node) const {
+	if (data_stats) {
+		node.rows = data_stats->Rows(node);
+	} else {
+		EstimateRows(node);
 	}
 	MPFCostFeatures features {};
 	AddOwnFeatures(node, features);
@@ -377,8 +386,13 @@ void MPFPlanEnumerator::AddOwnFeatures(const MPFPlanNode &node, MPFCostFeatures 
 		const auto column = node.output_variables & right.output_variables;
 		const auto cells = MatMulCells(node);
 		add(MPFCostFeature::SPALM_IN, left.rows + right.rows);
-		add(MPFCostFeature::DUPS, left.rows - DistinctTuples(left, row | join_variable));
-		add(MPFCostFeature::DUPS, right.rows - DistinctTuples(right, column | join_variable));
+		if (data_stats) {
+			add(MPFCostFeature::DUPS, left.rows - data_stats->Distinct(left, row | join_variable));
+			add(MPFCostFeature::DUPS, right.rows - data_stats->Distinct(right, column | join_variable));
+		} else {
+			add(MPFCostFeature::DUPS, left.rows - DistinctTuples(left, row | join_variable));
+			add(MPFCostFeature::DUPS, right.rows - DistinctTuples(right, column | join_variable));
+		}
 		add(MPFCostFeature::DENSE_OUT, cells);
 		add(MPFCostFeature::SPALM_OUT, node.rows);
 		features[idx_t(MPFCostFeature::N_SPALM)] += 1;
@@ -391,6 +405,9 @@ void MPFPlanEnumerator::AddOwnFeatures(const MPFPlanNode &node, MPFCostFeatures 
 
 double MPFPlanEnumerator::MatMulCells(const MPFPlanNode &node) const {
 	D_ASSERT(node.is_matmul);
+	if (data_stats) {
+		return data_stats->Cells(node);
+	}
 	auto &left = *node.left->left;
 	auto &right = *node.left->right;
 	const auto row = node.output_variables & left.output_variables;
@@ -630,6 +647,9 @@ string MPFPlanEnumerator::ToString(int64_t forced_plan) const {
 		          MPFNumber(cost_options.ratio) + ": kept " + to_string(subplans_kept) + " of " +
 		          to_string(subplans_seen) + " subplans in " + to_string(subplan_classes) + " classes, and " +
 		          to_string(plan_count) + " of " + to_string(complete_plans_seen) + " plans";
+	}
+	if (data_stats) {
+		result += "\n" + data_stats->ToString(relation_labels);
 	}
 	if (!has_forced_plan) {
 		return result;

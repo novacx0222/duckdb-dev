@@ -8,7 +8,9 @@
 
 #pragma once
 
+#include "duckdb/common/column_index.hpp"
 #include "duckdb/common/common.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
@@ -20,6 +22,11 @@ class ClientContext;
 class LogicalAggregate;
 struct MPFHints;
 class QueryGraphManager;
+class TableCatalogEntry;
+
+//! A set of relations or variables: bit i is the index i in MPFQuery. Variables can
+//! also have row numbers, in the bits after the ones of the query, see MPFPlanEnumerator.
+using mpf_set_t = uint64_t;
 
 //! SET mpf_planner, which the SPALM extension registers
 enum class MPFPlannerType : uint8_t { OFF, CS, CS_PLUS };
@@ -62,6 +69,10 @@ struct MPFRelation {
 	//! (same order as `variables`, at most the rows)
 	double cardinality = 1;
 	vector<double> distinct_counts;
+	//! For SET mpf_stats: the table that the relation scans without filters, and the
+	//! column of each variable in it (same order as `variables`); null for anything else
+	optional_ptr<TableCatalogEntry> table;
+	vector<ColumnIndex> table_columns;
 };
 
 //! SELECT <groups>, SUM(m1 * ... * mn) over inner equi-joins of relations

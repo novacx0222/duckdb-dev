@@ -13,13 +13,10 @@
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/optimizer/join_order/mpf_cost_model.hpp"
+#include "duckdb/optimizer/join_order/mpf_data_stats.hpp"
 #include "duckdb/optimizer/join_order/mpf_query.hpp"
 
 namespace duckdb {
-
-//! A set of relations or variables: bit i is the index i in MPFQuery. Variables can
-//! also have row numbers, in the bits after the ones of the query, see Solve.
-using mpf_set_t = uint64_t;
 
 enum class MPFPlanNodeType : uint8_t { SCAN, JOIN, PROJECT, OMITTED_AGGREGATE, AGGREGATE };
 
@@ -48,7 +45,8 @@ struct MPFPlanNode {
 	string description;
 	//! An aggregate that SPALM runs together with the join below (`left`)
 	bool is_matmul = false;
-	//! Estimated rows out, from the statistics of the relations
+	//! Estimated rows out, from the statistics of the relations, or from their data with
+	//! SET mpf_stats (MPFDataStats)
 	double rows = 1;
 	//! Estimated ms of the subplan: its operators, see MPFCostWeights. A MatMul
 	//! replaces the hash join below it, so that join counts only its sides.
@@ -71,7 +69,9 @@ struct MPFPlanNode {
 //! within a class is the cost and the rows, which the rank combines.
 class MPFPlanEnumerator {
 public:
-	MPFPlanEnumerator(const MPFQuery &query, MPFPlannerType planner, MPFCostOptions cost_options = MPFCostOptions());
+	//! With data_stats, the estimates come from the data of the relations (SET mpf_stats)
+	MPFPlanEnumerator(const MPFQuery &query, MPFPlannerType planner, MPFCostOptions cost_options = MPFCostOptions(),
+	                  unique_ptr<MPFDataStats> data_stats = nullptr);
 
 	//! Returns false and sets `reason` if the query has too many plans to keep
 	bool Solve(string &reason);
@@ -117,6 +117,8 @@ private:
 	double DistinctTuples(const MPFPlanNode &node, mpf_set_t variables) const;
 	//! Sets rows and cost, once the children have theirs
 	void Estimate(MPFPlanNode &node) const;
+	//! The rows from the statistics of the join order optimizer
+	void EstimateRows(MPFPlanNode &node) const;
 	//! What the operator of the node does, without its children
 	void AddOwnFeatures(const MPFPlanNode &node, MPFCostFeatures &features) const;
 	//! M * N of the dense result of a MatMul
@@ -135,6 +137,7 @@ private:
 	const MPFQuery &query;
 	MPFPlannerType planner;
 	MPFCostOptions cost_options;
+	unique_ptr<MPFDataStats> data_stats;
 	mpf_set_t all_relations = 0;
 	//! The variables of the GROUP BY
 	mpf_set_t query_variables = 0;

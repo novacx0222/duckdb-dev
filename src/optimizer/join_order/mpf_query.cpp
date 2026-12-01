@@ -378,6 +378,40 @@ static void AddStatistics(const SingleJoinRelation &relation_info, idx_t relatio
 	}
 }
 
+//! The table and columns that SET mpf_stats reads: only a scan of a table without filters
+//! or a sample, since the statistics count all of its rows
+static void AddTableColumns(const LogicalOperator &relation_op, idx_t relation_id, MPFQuery &query) {
+	if (relation_op.type != LogicalOperatorType::LOGICAL_GET || !relation_op.children.empty()) {
+		return;
+	}
+	auto &get = relation_op.Cast<LogicalGet>();
+	auto table = get.GetTable();
+	if (!table || !table->IsDuckTable() || !get.table_filters.filters.empty() || get.extra_info.sample_options) {
+		return;
+	}
+	auto &relation = query.relations[relation_id];
+	vector<ColumnIndex> table_columns;
+	for (auto &variable : relation.variables) {
+		for (auto &column : query.variables[variable].columns) {
+			if (column.relation_id != relation_id) {
+				continue;
+			}
+			const auto index = get.projection_ids.empty() ? column.binding.column_index
+			                                              : get.projection_ids[column.binding.column_index];
+			auto &column_index = get.GetColumnIds()[index];
+			if (column_index.IsVirtualColumn() || !column_index.HasPrimaryIndex()) {
+				return;
+			}
+			table_columns.push_back(ColumnIndex(column_index.GetPrimaryIndex()));
+		}
+	}
+	if (table_columns.size() != relation.variables.size()) {
+		return;
+	}
+	relation.table = table;
+	relation.table_columns = std::move(table_columns);
+}
+
 unique_ptr<MPFQuery> MPFQuery::TryBuild(const LogicalAggregate &aggregate, QueryGraphManager &query_graph_manager,
                                         const MPFHints &hints, string &reason) {
 	vector<reference<const BoundColumnRefExpression>> factors;
@@ -448,6 +482,7 @@ unique_ptr<MPFQuery> MPFQuery::TryBuild(const LogicalAggregate &aggregate, Query
 	}
 	for (idx_t i = 0; i < relations.size(); i++) {
 		AddStatistics(*relations[i], i, *query);
+		AddTableColumns(relations[i]->op, i, *query);
 	}
 	return query;
 }

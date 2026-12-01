@@ -4,7 +4,9 @@
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/pair.hpp"
 #include "duckdb/common/printer.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/optimizer/join_order/cost_model.hpp"
+#include "duckdb/optimizer/join_order/mpf_data_stats.hpp"
 #include "duckdb/optimizer/join_order/mpf_hints.hpp"
 #include "duckdb/optimizer/join_order/mpf_plan_enumerator.hpp"
 #include "duckdb/optimizer/join_order/mpf_query.hpp"
@@ -100,6 +102,43 @@ unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(unique_ptr<LogicalOpera
 	return new_logical_plan;
 }
 
+//! SET mpf_stats: the statistics from the data of the relations, or null for those of the
+//! join order optimizer. AUTO compares the predicted time of FULL with the cheapest plan by OFF.
+static unique_ptr<MPFDataStats> LoadMPFDataStats(ClientContext &context, const MPFQuery &query, MPFPlannerType planner,
+                                                 const MPFCostOptions &cost_options, const MPFStatsOptions &options) {
+	string reason;
+	if (!MPFDataStats::IsChain(query, reason)) {
+		Printer::Print("[mpf] data statistics: off (" + reason + ")");
+		return nullptr;
+	}
+	auto level = options.level;
+	if (level == MPFStatsLevel::AUTO) {
+		MPFPlanEnumerator enumerator(query, planner, cost_options);
+		if (!enumerator.Solve(reason) || enumerator.Plans().empty()) {
+			Printer::Print("[mpf] data statistics: off (no plans by off)");
+			return nullptr;
+		}
+		const auto cheapest = enumerator.Plans()[enumerator.Cheapest()].get().cost;
+		double table, query_part;
+		MPFDataStats::PredictElements(query, options, table, query_part);
+		const auto predicted = (table + query_part) * options.ns / 1e6;
+		const auto use_full = predicted <= options.gate * cheapest;
+		Printer::Print(StringUtil::Format("[mpf] data statistics: auto -> %s (predicted %.4g ms for %.4g + %.4g "
+		                                  "elements %s %g x %.4g ms, the cheapest plan by off)",
+		                                  use_full ? "full" : "off", predicted, table, query_part,
+		                                  use_full ? "<=" : ">", options.gate, cheapest));
+		if (!use_full) {
+			return nullptr;
+		}
+		level = MPFStatsLevel::FULL;
+	}
+	auto stats = MPFDataStats::TryLoad(context, query, level, options, reason);
+	if (!stats) {
+		Printer::Print("[mpf] data statistics: off (" + reason + ")");
+	}
+	return stats;
+}
+
 optional_ptr<const MPFPlanNode> JoinOrderOptimizer::ChooseMPFPlan(bool reorderable, unique_ptr<MPFQuery> &query,
                                                                   unique_ptr<MPFPlanEnumerator> &enumerator) {
 	// Before anything else: a table of a hint can be gone since SET mpf_hints
@@ -115,7 +154,14 @@ optional_ptr<const MPFPlanNode> JoinOrderOptimizer::ChooseMPFPlan(bool reorderab
 		return nullptr;
 	}
 	Printer::Print(query->ToString());
-	enumerator = make_uniq<MPFPlanEnumerator>(*query, MPFQuery::GetPlanner(context), MPFCostOptions::Get(context));
+	const auto planner = MPFQuery::GetPlanner(context);
+	const auto cost_options = MPFCostOptions::Get(context);
+	const auto stats_options = MPFStatsOptions::Get(context);
+	unique_ptr<MPFDataStats> data_stats;
+	if (stats_options.level != MPFStatsLevel::OFF) {
+		data_stats = LoadMPFDataStats(context, *query, planner, cost_options, stats_options);
+	}
+	enumerator = make_uniq<MPFPlanEnumerator>(*query, planner, cost_options, std::move(data_stats));
 	if (!enumerator->Solve(reason)) {
 		Printer::Print("[mpf] not enumerated: " + reason);
 		return nullptr;

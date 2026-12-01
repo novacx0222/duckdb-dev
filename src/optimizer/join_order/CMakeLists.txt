@@ -6,6 +6,7 @@ add_library_unity(
   join_node.cpp
   join_order_optimizer.cpp
   mpf_cost_model.cpp
+  mpf_data_stats.cpp
   mpf_hints.cpp
   mpf_query.cpp
   mpf_plan_enumerator.cpp
