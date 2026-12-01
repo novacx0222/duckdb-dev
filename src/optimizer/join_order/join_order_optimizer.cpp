@@ -103,7 +103,8 @@ unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(unique_ptr<LogicalOpera
 }
 
 //! SET mpf_stats: the statistics from the data of the relations, or null for those of the
-//! join order optimizer. AUTO compares the predicted time of FULL with the cheapest plan by OFF.
+//! join order optimizer. AUTO compares the predicted time of FULL with max_ms, and only if it
+//! is more and there is a gate, with the cheapest plan by OFF.
 static unique_ptr<MPFDataStats> LoadMPFDataStats(ClientContext &context, const MPFQuery &query, MPFPlannerType planner,
                                                  const MPFCostOptions &cost_options, const MPFStatsOptions &options) {
 	string reason;
@@ -113,20 +114,25 @@ static unique_ptr<MPFDataStats> LoadMPFDataStats(ClientContext &context, const M
 	}
 	auto level = options.level;
 	if (level == MPFStatsLevel::AUTO) {
-		MPFPlanEnumerator enumerator(query, planner, cost_options);
-		if (!enumerator.Solve(reason) || enumerator.Plans().empty()) {
-			Printer::Print("[mpf] data statistics: off (no plans by off)");
-			return nullptr;
-		}
-		const auto cheapest = enumerator.Plans()[enumerator.Cheapest()].get().cost;
 		double table, query_part;
 		MPFDataStats::PredictElements(query, options, table, query_part);
 		const auto predicted = (table + query_part) * options.ns / 1e6;
-		const auto use_full = predicted <= options.gate * cheapest;
+		auto use_full = predicted <= options.max_ms;
+		auto why = StringUtil::Format("%s %g ms", use_full ? "<=" : ">", options.max_ms);
+		if (!use_full && options.gate > 0) {
+			MPFPlanEnumerator enumerator(query, planner, cost_options);
+			if (enumerator.Solve(reason) && !enumerator.Plans().empty()) {
+				const auto cheapest = enumerator.Plans()[enumerator.Cheapest()].get().cost;
+				use_full = predicted <= options.gate * cheapest;
+				why += StringUtil::Format(", %s %g x %.4g ms, the cheapest plan by off", use_full ? "<=" : ">",
+				                          options.gate, cheapest);
+			} else {
+				why += ", no plans by off";
+			}
+		}
 		Printer::Print(StringUtil::Format("[mpf] data statistics: auto -> %s (predicted %.4g ms for %.4g + %.4g "
-		                                  "elements %s %g x %.4g ms, the cheapest plan by off)",
-		                                  use_full ? "full" : "off", predicted, table, query_part,
-		                                  use_full ? "<=" : ">", options.gate, cheapest));
+		                                  "elements %s)",
+		                                  use_full ? "full" : "off", predicted, table, query_part, why));
 		if (!use_full) {
 			return nullptr;
 		}

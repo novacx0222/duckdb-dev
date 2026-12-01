@@ -19,7 +19,11 @@
 namespace duckdb {
 
 class ClientContext;
+class DataTable;
+class DuckTransaction;
+class MPFWorkers;
 struct MPFPlanNode;
+struct StorageIndex;
 
 //! SET mpf_stats, which the SPALM extension registers: where the sizes that the MPF cost
 //! model weighs come from.
@@ -29,8 +33,9 @@ struct MPFPlanNode;
 //! - FULL: from the data of the chain: exact paths through each piece (the rows of joins
 //!   that do not aggregate), exact M and N, and the distinct pairs of each piece (the rows of
 //!   an aggregate or MatMul) from a sample;
-//! - AUTO: FULL when its predicted time is at most `gate` times the estimated cost of the
-//!   cheapest plan by OFF, else OFF.
+//! - AUTO: FULL when its predicted time is at most `max_ms` (or, with a `gate`, at most that
+//!   times the estimated cost of the cheapest plan by OFF), else OFF. The prediction needs
+//!   only the rows of the tables, so OFF plans only for the gate.
 //! Only for a chain of tables (MPFDataStats::IsChain); any other query keeps OFF. The plan
 //! that runs stays the chosen one: nothing here runs at execution.
 enum class MPFStatsLevel : uint8_t { OFF, PAIRS, FULL, AUTO };
@@ -43,9 +48,17 @@ struct MPFStatsOptions {
 	idx_t sample = 64;
 	idx_t heavy = 16;
 	idx_t budget = 65536;
-	//! AUTO: FULL if predicted ms <= gate * the cheapest plan's cost by OFF, at ns per element
-	double gate = 0.3;
+	//! AUTO: FULL if the predicted ms (at ns per element) <= max_ms, or <= gate * the cheapest
+	//! plan's cost by OFF (gate 0: no plans by OFF)
+	double max_ms = 50;
+	double gate = 0;
 	double ns = 2;
+	//! Threads that read the tables and compute the paths: 0 those of DuckDB when the tables
+	//! have enough rows, else one
+	idx_t threads = 0;
+	//! The distinct (row, col) pairs of a table: 0 exact only when the table is sorted by them
+	//! (free), else its rows (SPALM needs tables without repeated pairs); 1 always exact
+	idx_t exact_distinct = 0;
 	//! Of the random draws, so that a query always gets the same estimates
 	uint64_t seed = 0;
 
@@ -73,6 +86,10 @@ struct MPFStatsOptions {
 //!   paths(right)), the exact selectivity of the join on the paths.
 //! The per-table part (the columns, their degree vectors, distinct pairs and indexes) does
 //! not depend on the query and could be cached, like ANALYZE; it is timed apart.
+//! FULL computes the paths through every piece up front (the planner asks for all of them),
+//! by piece length, each a pass over an end table along its index (a sparse matrix times a
+//! vector), in parallel; the degree vectors come with the scan, and an index on a column by
+//! which the table is sorted is the table itself.
 class MPFDataStats {
 public:
 	//! Whether the query is a chain of tables that the statistics can read; `reason` if not
@@ -101,11 +118,15 @@ public:
 private:
 	MPFDataStats(const MPFQuery &query, MPFStatsLevel level, const MPFStatsOptions &options);
 
-	//! The CSR of a table on one of its columns: the other column's values per key value
+	//! The CSR of a table on one of its columns: the other column's values per key value,
+	//! in `own` or, when the table is sorted by that column, its other column
 	struct Index {
 		vector<idx_t> offsets;
-		vector<int32_t> other;
+		vector<int32_t> own;
+		const int32_t *other = nullptr;
 	};
+	//! How the distinct pairs of a table were found
+	enum class DistinctSource : uint8_t { NONE, SORTED, EXACT, ROWS };
 	//! A step of a walk through a piece: the relation, the variable in and the one out
 	struct Step {
 		idx_t relation;
@@ -114,6 +135,14 @@ private:
 		const Index *index;
 		const vector<double> *paths_to_end;
 	};
+
+	//! Reads relation r into its columns and counts their values (on any thread)
+	bool ScanRelation(ClientContext &context, DuckTransaction &transaction, DataTable &storage,
+	                  const vector<StorageIndex> &storage_ids, idx_t r, idx_t value_limit, string &reason);
+	//! The indexes and paths that FULL walks, up front and in parallel
+	void BuildIndexes(MPFWorkers &workers);
+	void ComputeMarginals(MPFWorkers &workers);
+	void BuildIndex(idx_t relation, idx_t slot, Index &index) const;
 
 	idx_t Slot(idx_t relation, idx_t variable) const;
 	//! The piece of the chain (first and last position) that the relations are
@@ -153,10 +182,21 @@ private:
 	vector<idx_t> rel_at;
 	vector<idx_t> var_at;
 	vector<idx_t> position;
-	//! Per relation: its two variables and their columns
+	//! Per relation: its name, its two variables and their columns
+	vector<string> relation_names;
 	vector<array<idx_t, 2>> relation_variables;
 	vector<array<vector<int32_t>, 2>> columns;
 	vector<idx_t> rows;
+	//! Per relation and column: how often each value occurs, and whether the column is sorted
+	vector<array<vector<uint32_t>, 2>> counts;
+	vector<array<bool, 2>> sorted;
+	//! Per relation: whether it is sorted by (column 0, column 1) or (column 1, column 0), and
+	//! the rows equal to the one before (the repeated pairs, when it is)
+	vector<bool> pair_sorted;
+	vector<idx_t> adjacent_repeats;
+	vector<DistinctSource> distinct_source;
+	//! The threads that FULL uses
+	idx_t threads = 1;
 	//! Per variable: its largest value + 1 (at least 1)
 	vector<idx_t> domain;
 

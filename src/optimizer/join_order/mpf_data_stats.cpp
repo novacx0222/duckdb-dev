@@ -3,18 +3,27 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/thread.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/optimizer/join_order/mpf_plan_enumerator.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <mutex>
 
 namespace duckdb {
 
@@ -23,9 +32,14 @@ static constexpr idx_t MPF_NO_RELATION = DConstants::INVALID_INDEX;
 static constexpr idx_t MPF_VALUES_PER_ROW = 16;
 static constexpr idx_t MPF_VALUES_MARGIN = idx_t(1) << 20;
 static constexpr idx_t MPF_MAX_DOMAIN = idx_t(1) << 30;
-//! Elements that the per-table part touches per row (FULL): the scan (2), the degree
-//! vectors (2), the indexes on both columns (2 + 2) and the distinct pairs (1)
-static constexpr double MPF_TABLE_ELEMENTS_PER_ROW = 9;
+//! Elements that the per-table part touches per row (FULL), for AUTO: the scan, which also
+//! counts the values (2), and an index on a column by which the table is not sorted (2)
+static constexpr double MPF_TABLE_ELEMENTS_PER_ROW = 4;
+//! threads 0: the threads of DuckDB from this many rows of all tables, else one
+static constexpr idx_t MPF_PARALLEL_ROWS = 50000;
+//! A pass over a table along an index is split into tasks of about this many rows
+static constexpr idx_t MPF_TASK_ROWS = idx_t(1) << 18;
+static constexpr idx_t MPF_MAX_THREADS = 64;
 
 using MPFStatsClock = std::chrono::steady_clock;
 
@@ -56,6 +70,156 @@ static double MPFDraws(double combinations, double rows) {
 		return rows;
 	}
 	return combinations * -std::expm1(-per_value);
+}
+
+//===--------------------------------------------------------------------===//
+// Threads
+//===--------------------------------------------------------------------===//
+//! Runs batches of tasks on a few threads, the caller's included. The tasks of a batch write
+//! to separate places; Run returns when all ran, and rethrows the first exception of one.
+class MPFWorkers {
+public:
+	explicit MPFWorkers(idx_t count_p) : count(MaxValue<idx_t>(count_p, 1)) {
+#ifdef DUCKDB_NO_THREADS
+		count = 1;
+#else
+		for (idx_t i = 1; i < count; i++) {
+			workers.emplace_back([this]() { Work(); });
+		}
+#endif
+	}
+	~MPFWorkers() {
+#ifndef DUCKDB_NO_THREADS
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			stop = true;
+		}
+		wake.notify_all();
+		for (auto &worker : workers) {
+			worker.join();
+		}
+#endif
+	}
+	idx_t Count() const {
+		return count;
+	}
+	void Run(vector<std::function<void()>> &tasks) {
+#ifndef DUCKDB_NO_THREADS
+		if (!workers.empty() && tasks.size() > 1) {
+			{
+				std::lock_guard<std::mutex> guard(lock);
+				batch = &tasks;
+				next = 0;
+				finished = 0;
+				error = nullptr;
+				generation++;
+			}
+			wake.notify_all();
+			Drain(tasks);
+			std::exception_ptr failure;
+			{
+				std::unique_lock<std::mutex> guard(lock);
+				done.wait(guard, [&]() { return finished == tasks.size() && active == 0; });
+				batch = nullptr;
+				failure = error;
+				error = nullptr;
+			}
+			if (failure) {
+				std::rethrow_exception(failure);
+			}
+			return;
+		}
+#endif
+		for (auto &task : tasks) {
+			task();
+		}
+	}
+
+private:
+	idx_t count;
+#ifndef DUCKDB_NO_THREADS
+	void Drain(vector<std::function<void()>> &tasks) {
+		while (true) {
+			const auto i = next.fetch_add(1);
+			if (i >= tasks.size()) {
+				return;
+			}
+			std::exception_ptr failure;
+			try {
+				tasks[i]();
+			} catch (...) {
+				failure = std::current_exception();
+			}
+			bool last;
+			{
+				std::lock_guard<std::mutex> guard(lock);
+				if (failure && !error) {
+					error = failure;
+				}
+				last = ++finished == tasks.size();
+			}
+			if (last) {
+				done.notify_all();
+			}
+		}
+	}
+	void Work() {
+		idx_t seen = 0;
+		while (true) {
+			vector<std::function<void()>> *tasks;
+			{
+				std::unique_lock<std::mutex> guard(lock);
+				wake.wait(guard, [&]() { return stop || generation != seen; });
+				if (stop) {
+					return;
+				}
+				seen = generation;
+				// Woken after the caller finished the batch alone
+				if (!batch) {
+					continue;
+				}
+				tasks = batch;
+				active++;
+			}
+			Drain(*tasks);
+			{
+				std::lock_guard<std::mutex> guard(lock);
+				active--;
+			}
+			done.notify_all();
+		}
+	}
+
+	vector<std::thread> workers;
+	std::mutex lock;
+	std::condition_variable wake;
+	std::condition_variable done;
+	vector<std::function<void()>> *batch = nullptr;
+	std::atomic<idx_t> next {0};
+	idx_t finished = 0;
+	idx_t active = 0;
+	idx_t generation = 0;
+	bool stop = false;
+	std::exception_ptr error;
+#endif
+};
+
+//! result[x] for x in [begin, end): the sum of `rest` over the other values of x in the index
+static void MPFGather(const idx_t *offsets, const int32_t *other, const double *rest, double *result, idx_t begin,
+                      idx_t end) {
+	for (idx_t x = begin; x < end; x++) {
+		double sum0 = 0, sum1 = 0;
+		auto i = offsets[x];
+		const auto stop = offsets[x + 1];
+		for (; i + 1 < stop; i += 2) {
+			sum0 += rest[other[i]];
+			sum1 += rest[other[i + 1]];
+		}
+		if (i < stop) {
+			sum0 += rest[other[i]];
+		}
+		result[x] = sum0 + sum1;
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -114,6 +278,8 @@ void MPFStatsOptions::ParseOptions(const string &text, MPFStatsOptions &options)
 			options.budget = count(1);
 		} else if (name == "seed") {
 			options.seed = count(0);
+		} else if (name == "max_ms") {
+			options.max_ms = value;
 		} else if (name == "gate") {
 			options.gate = value;
 		} else if (name == "ns") {
@@ -121,16 +287,25 @@ void MPFStatsOptions::ParseOptions(const string &text, MPFStatsOptions &options)
 				throw InvalidInputException("mpf_stats_options: ns must be more than 0, got '%s'", value_text);
 			}
 			options.ns = value;
+		} else if (name == "threads") {
+			options.threads = count(0);
+		} else if (name == "exact_distinct") {
+			options.exact_distinct = count(0);
+			if (options.exact_distinct > 1) {
+				throw InvalidInputException("mpf_stats_options: exact_distinct must be 0 or 1, got '%s'", value_text);
+			}
 		} else {
-			throw InvalidInputException(
-			    "mpf_stats_options: unknown option '%s' (sample, heavy, budget, gate, ns, seed)", name);
+			throw InvalidInputException("mpf_stats_options: unknown option '%s' (sample, heavy, budget, max_ms, gate, "
+			                            "ns, threads, exact_distinct, seed)",
+			                            name);
 		}
 	}
 }
 
 string MPFStatsOptions::ToString() const {
-	return StringUtil::Format("sample %llu, heavy %llu, budget %llu, gate %g, ns %g, seed %llu", sample, heavy, budget,
-	                          gate, ns, seed);
+	return StringUtil::Format(
+	    "sample %llu, heavy %llu, budget %llu, max_ms %g, gate %g, ns %g, threads %llu, exact_distinct %llu, seed %llu",
+	    sample, heavy, budget, max_ms, gate, ns, threads, exact_distinct, seed);
 }
 
 MPFStatsOptions MPFStatsOptions::Get(ClientContext &context) {
@@ -266,10 +441,16 @@ MPFDataStats::MPFDataStats(const MPFQuery &query, MPFStatsLevel level, const MPF
 		position[rel_at[p]] = p;
 	}
 	for (auto &relation : query.relations) {
+		relation_names.push_back(relation.name);
 		relation_variables.push_back({relation.variables[0], relation.variables[1]});
 	}
 	columns.resize(relation_count);
 	rows.assign(relation_count, 0);
+	counts.resize(relation_count);
+	sorted.assign(relation_count, {false, false});
+	pair_sorted.assign(relation_count, false);
+	adjacent_repeats.assign(relation_count, 0);
+	distinct_source.assign(relation_count, DistinctSource::NONE);
 	domain.assign(query.variables.size(), 1);
 	degrees.resize(relation_count);
 	base_values.assign(relation_count, {-1.0, -1.0});
@@ -287,67 +468,66 @@ unique_ptr<MPFDataStats> MPFDataStats::TryLoad(ClientContext &context, const MPF
 	auto result = unique_ptr<MPFDataStats>(new MPFDataStats(query, level, options));
 	auto &stats = *result;
 	const auto scan_begin = MPFStatsClock::now();
-	const vector<LogicalType> types {LogicalType::INTEGER, LogicalType::INTEGER};
-	for (idx_t r = 0; r < stats.relation_count; r++) {
+	// In this thread: the transactions and columns, and the rows of the tables (without those
+	// of this transaction), which bound the arrays of the values and choose the threads
+	const auto n = stats.relation_count;
+	vector<reference<DuckTransaction>> transactions;
+	vector<reference<DataTable>> storages;
+	vector<vector<StorageIndex>> storage_ids(n);
+	idx_t stored_rows = 0;
+	for (idx_t r = 0; r < n; r++) {
 		auto &relation = query.relations[r];
 		// A copy of the pointer: the query is const, the table is read
 		auto table_entry = relation.table;
 		auto &table = table_entry->Cast<DuckTableEntry>();
-		auto &storage = table.GetStorage();
-		auto &transaction = DuckTransaction::Get(context, table.catalog);
-		vector<StorageIndex> storage_ids;
+		storages.push_back(table.GetStorage());
+		transactions.push_back(DuckTransaction::Get(context, table.catalog));
 		for (auto &column : relation.table_columns) {
-			storage_ids.push_back(table.GetStorageIndex(column));
+			storage_ids[r].push_back(table.GetStorageIndex(column));
 		}
-		// The rows that the query sees: committed, and those of this transaction
-		TableScanState state;
-		storage.InitializeScan(context, transaction, state, storage_ids);
-		DataChunk chunk;
-		chunk.Initialize(context, types);
-		auto &relation_columns = stats.columns[r];
-		for (auto &column : relation_columns) {
-			column.reserve(storage.GetTotalRows());
+		stored_rows += storages.back().get().GetTotalRows();
+	}
+	idx_t threads = options.threads;
+	if (threads == 0) {
+		threads = stored_rows >= MPF_PARALLEL_ROWS
+		              ? idx_t(MaxValue<int32_t>(TaskScheduler::GetScheduler(context).NumberOfThreads(), 1))
+		              : 1;
+	}
+	// No more threads than tasks: a scan per table; for FULL an index per column of a table,
+	// and the passes along them in parts of MPF_TASK_ROWS
+	auto tasks_at_most = n;
+	if (level == MPFStatsLevel::FULL) {
+		tasks_at_most = MaxValue<idx_t>(2 * n, stored_rows / MPF_TASK_ROWS);
+	}
+	stats.threads = MinValue(MinValue(threads, MPF_MAX_THREADS), tasks_at_most);
+	MPFWorkers workers(stats.threads);
+	stats.threads = workers.Count();
+
+	const auto value_limit = MinValue(MPF_VALUES_PER_ROW * stored_rows + MPF_VALUES_MARGIN, MPF_MAX_DOMAIN);
+	vector<string> reasons(n);
+	vector<char> scanned(n, 0);
+	vector<std::function<void()>> tasks;
+	for (idx_t r = 0; r < n; r++) {
+		tasks.push_back([&, r]() {
+			scanned[r] =
+			    stats.ScanRelation(context, transactions[r], storages[r], storage_ids[r], r, value_limit, reasons[r]);
+		});
+	}
+	workers.Run(tasks);
+	for (idx_t r = 0; r < n; r++) {
+		if (!scanned[r]) {
+			reason = reasons[r];
+			return nullptr;
 		}
-		while (true) {
-			chunk.Reset();
-			storage.Scan(transaction, chunk, state);
-			const auto count = chunk.size();
-			if (count == 0) {
-				break;
-			}
-			for (idx_t k = 0; k < 2; k++) {
-				UnifiedVectorFormat format;
-				chunk.data[k].ToUnifiedFormat(count, format);
-				auto data = UnifiedVectorFormat::GetData<int32_t>(format);
-				auto &column = relation_columns[k];
-				for (idx_t i = 0; i < count; i++) {
-					const auto index = format.sel->get_index(i);
-					if (!format.validity.RowIsValid(index)) {
-						reason = "a NULL key in " + relation.name;
-						return nullptr;
-					}
-					if (data[index] < 0) {
-						reason = "a negative key in " + relation.name;
-						return nullptr;
-					}
-					column.push_back(data[index]);
-				}
-			}
-		}
-		stats.rows[r] = relation_columns[0].size();
 	}
 	stats.scan_ms = MPFMsSince(scan_begin);
 
 	idx_t total_rows = 0;
-	for (idx_t r = 0; r < stats.relation_count; r++) {
+	for (idx_t r = 0; r < n; r++) {
 		total_rows += stats.rows[r];
 		for (idx_t k = 0; k < 2; k++) {
-			auto &column = stats.columns[r][k];
 			const auto variable = stats.relation_variables[r][k];
-			if (!column.empty()) {
-				const auto largest = idx_t(*std::max_element(column.begin(), column.end()));
-				stats.domain[variable] = MaxValue(stats.domain[variable], largest + 1);
-			}
+			stats.domain[variable] = MaxValue(stats.domain[variable], idx_t(stats.counts[r][k].size()));
 		}
 	}
 	const auto limit = MinValue(MPF_VALUES_PER_ROW * total_rows + MPF_VALUES_MARGIN, MPF_MAX_DOMAIN);
@@ -358,14 +538,248 @@ unique_ptr<MPFDataStats> MPFDataStats::TryLoad(ClientContext &context, const MPF
 			return nullptr;
 		}
 	}
+	for (idx_t r = 0; r < n; r++) {
+		for (idx_t k = 0; k < 2; k++) {
+			stats.counts[r][k].resize(stats.domain[stats.relation_variables[r][k]], 0);
+		}
+	}
 	// The per-table part: what the estimates of any plan start from
-	for (idx_t r = 0; r < stats.relation_count; r++) {
+	for (idx_t r = 0; r < n; r++) {
 		for (auto variable : stats.relation_variables[r]) {
 			stats.BaseValues(r, variable);
 		}
 		stats.BaseDistinct(r);
 	}
+	if (level == MPFStatsLevel::FULL) {
+		stats.BuildIndexes(workers);
+		stats.ComputeMarginals(workers);
+	}
 	return result;
+}
+
+bool MPFDataStats::ScanRelation(ClientContext &context, DuckTransaction &transaction, DataTable &storage,
+                                const vector<StorageIndex> &storage_ids, idx_t r, idx_t value_limit, string &reason) {
+	// The rows that the query sees: committed, and those of this transaction
+	TableScanState state;
+	storage.InitializeScan(context, transaction, state, storage_ids);
+	DataChunk chunk;
+	chunk.Initialize(context, {LogicalType::INTEGER, LogicalType::INTEGER});
+	auto &column0 = columns[r][0];
+	auto &column1 = columns[r][1];
+	auto &count0 = counts[r][0];
+	auto &count1 = counts[r][1];
+	column0.reserve(storage.GetTotalRows());
+	column1.reserve(storage.GetTotalRows());
+	auto &name = relation_names[r];
+	// Whether the table is sorted by each column and by the pairs, and the rows equal to the one
+	// before: keys are never negative, so the first row is sorted and not a repeat
+	bool sorted0 = true, sorted1 = true, sorted01 = true, sorted10 = true;
+	idx_t repeats = 0;
+	int32_t previous0 = -1, previous1 = -1;
+	int32_t largest0 = -1, largest1 = -1;
+	while (true) {
+		chunk.Reset();
+		storage.Scan(transaction, chunk, state);
+		const auto count = chunk.size();
+		if (count == 0) {
+			break;
+		}
+		UnifiedVectorFormat format0, format1;
+		chunk.data[0].ToUnifiedFormat(count, format0);
+		chunk.data[1].ToUnifiedFormat(count, format1);
+		if (!format0.validity.AllValid() || !format1.validity.AllValid()) {
+			for (idx_t i = 0; i < count; i++) {
+				if (!format0.validity.RowIsValid(format0.sel->get_index(i)) ||
+				    !format1.validity.RowIsValid(format1.sel->get_index(i))) {
+					reason = "a NULL key in " + name;
+					return false;
+				}
+			}
+		}
+		const auto begin = column0.size();
+		if (begin + count >= idx_t(NumericLimits<uint32_t>::Maximum())) {
+			reason = "too many rows in " + name;
+			return false;
+		}
+		column0.resize(begin + count);
+		column1.resize(begin + count);
+		const auto data0 = UnifiedVectorFormat::GetData<int32_t>(format0);
+		const auto data1 = UnifiedVectorFormat::GetData<int32_t>(format1);
+		auto out0 = column0.data() + begin;
+		auto out1 = column1.data() + begin;
+		int32_t any = 0, chunk_largest0 = 0, chunk_largest1 = 0;
+		for (idx_t i = 0; i < count; i++) {
+			const auto x = data0[format0.sel->get_index(i)];
+			const auto y = data1[format1.sel->get_index(i)];
+			out0[i] = x;
+			out1[i] = y;
+			any |= x | y;
+			chunk_largest0 = MaxValue(chunk_largest0, x);
+			chunk_largest1 = MaxValue(chunk_largest1, y);
+		}
+		if (any < 0) {
+			reason = "a negative key in " + name;
+			return false;
+		}
+		for (idx_t k = 0; k < 2; k++) {
+			const auto largest = idx_t(k == 0 ? chunk_largest0 : chunk_largest1);
+			if (largest >= value_limit) {
+				reason = StringUtil::Format("keys of v%llu up to %llu, too sparse for arrays", relation_variables[r][k],
+				                            largest);
+				return false;
+			}
+			auto &values = k == 0 ? count0 : count1;
+			if (largest >= values.size()) {
+				values.resize(MinValue(MaxValue(largest + 1, 2 * idx_t(values.size())), value_limit), 0);
+			}
+		}
+		largest0 = MaxValue(largest0, chunk_largest0);
+		largest1 = MaxValue(largest1, chunk_largest1);
+		auto c0 = count0.data();
+		auto c1 = count1.data();
+		for (idx_t i = 0; i < count; i++) {
+			const auto x = out0[i];
+			const auto y = out1[i];
+			c0[x]++;
+			c1[y]++;
+			sorted0 &= x >= previous0;
+			sorted1 &= y >= previous1;
+			sorted01 &= (x > previous0) | ((x == previous0) & (y >= previous1));
+			sorted10 &= (y > previous1) | ((y == previous1) & (x >= previous0));
+			repeats += (x == previous0) & (y == previous1);
+			previous0 = x;
+			previous1 = y;
+		}
+	}
+	rows[r] = column0.size();
+	count0.resize(idx_t(largest0 + 1));
+	count1.resize(idx_t(largest1 + 1));
+	sorted[r] = {sorted0, sorted1};
+	pair_sorted[r] = sorted01 || sorted10;
+	adjacent_repeats[r] = repeats;
+	return true;
+}
+
+void MPFDataStats::BuildIndex(idx_t relation, idx_t slot, Index &index) const {
+	auto &values = counts[relation][slot];
+	index.offsets.resize(values.size() + 1);
+	index.offsets[0] = 0;
+	for (idx_t x = 0; x < values.size(); x++) {
+		index.offsets[x + 1] = index.offsets[x] + values[x];
+	}
+	auto &others = columns[relation][1 - slot];
+	if (sorted[relation][slot]) {
+		// The rows of each value are together, in the order of the values: the table itself
+		index.other = others.data();
+		return;
+	}
+	// In the order of the rows, as a stable sort
+	auto &keys = columns[relation][slot];
+	index.own.resize(keys.size());
+	vector<idx_t> fill(index.offsets.begin(), index.offsets.end() - 1);
+	for (idx_t i = 0; i < keys.size(); i++) {
+		index.own[fill[keys[i]]++] = others[i];
+	}
+	index.other = index.own.data();
+}
+
+void MPFDataStats::BuildIndexes(MPFWorkers &workers) {
+	const auto begin = MPFStatsClock::now();
+	// The indexes that the paths walk (on the end column of an end table of a piece) and those
+	// that the samples walk (Sampled: from the end with the lower variable index)
+	vector<pair<idx_t, idx_t>> needed;
+	auto need = [&](idx_t relation, idx_t variable) {
+		const auto slot = Slot(relation, variable);
+		if (!indexes[relation][slot]) {
+			indexes[relation][slot] = make_uniq<Index>();
+			needed.emplace_back(relation, slot);
+		}
+	};
+	for (idx_t lo = 0; lo < relation_count; lo++) {
+		for (idx_t hi = lo + 1; hi < relation_count; hi++) {
+			need(rel_at[lo], var_at[lo]);
+			need(rel_at[hi], var_at[hi + 1]);
+			const bool forward = var_at[lo] < var_at[hi + 1];
+			for (idx_t p = lo; p <= hi; p++) {
+				need(rel_at[p], forward ? var_at[p] : var_at[p + 1]);
+			}
+		}
+	}
+	vector<std::function<void()>> tasks;
+	for (auto &entry : needed) {
+		const auto relation = entry.first;
+		const auto slot = entry.second;
+		tasks.push_back([this, relation, slot]() { BuildIndex(relation, slot, *indexes[relation][slot]); });
+	}
+	workers.Run(tasks);
+	for (auto &entry : needed) {
+		if (!sorted[entry.first][entry.second]) {
+			table_elements += 2 * double(rows[entry.first]);
+		}
+	}
+	table_ms += MPFMsSince(begin);
+}
+
+void MPFDataStats::ComputeMarginals(MPFWorkers &workers) {
+	// By piece length: those of a piece need those of the piece without its end table
+	struct Job {
+		idx_t key;
+		idx_t table;
+		const Index *index;
+		const vector<double> *rest;
+		vector<double> result;
+	};
+	for (idx_t length = 1; length < relation_count; length++) {
+		vector<Job> jobs;
+		for (idx_t lo = 0; lo + length < relation_count; lo++) {
+			const auto hi = lo + length;
+			for (idx_t side = 0; side < 2; side++) {
+				Job job;
+				job.key = (lo * relation_count + hi) * 2 + side;
+				const auto end = side == 0 ? var_at[lo] : var_at[hi + 1];
+				job.table = side == 0 ? rel_at[lo] : rel_at[hi];
+				job.rest = side == 0 ? &Marginal(lo + 1, hi, 0) : &Marginal(lo, hi - 1, 1);
+				job.index = &GetIndex(job.table, end);
+				job.result.assign(domain[end], 0.0);
+				jobs.push_back(std::move(job));
+			}
+		}
+		const auto begin = MPFStatsClock::now();
+		vector<std::function<void()>> tasks;
+		for (auto &job : jobs) {
+			// Large tables in parts with about as many rows each
+			const auto table_rows = rows[job.table];
+			const auto values = job.result.size();
+			const auto parts =
+			    workers.Count() > 1 ? MaxValue<idx_t>(1, MinValue(table_rows / MPF_TASK_ROWS, 4 * workers.Count())) : 1;
+			auto &offsets = job.index->offsets;
+			idx_t x_begin = 0;
+			for (idx_t part = 1; part <= parts; part++) {
+				idx_t x_end = values;
+				if (part < parts) {
+					const auto target = table_rows * part / parts;
+					x_end = idx_t(std::upper_bound(offsets.begin(), offsets.begin() + int64_t(values) + 1, target) -
+					              offsets.begin()) -
+					        1;
+					x_end = MaxValue(x_end, x_begin);
+				}
+				if (x_end > x_begin) {
+					auto *target_job = &job;
+					tasks.push_back([target_job, x_begin, x_end]() {
+						MPFGather(target_job->index->offsets.data(), target_job->index->other, target_job->rest->data(),
+						          target_job->result.data(), x_begin, x_end);
+					});
+				}
+				x_begin = x_end;
+			}
+		}
+		workers.Run(tasks);
+		for (auto &job : jobs) {
+			paths_elements += double(rows[job.table]);
+			marginals.emplace(job.key, std::move(job.result));
+		}
+		paths_ms += MPFMsSince(begin);
+	}
 }
 
 idx_t MPFDataStats::Slot(idx_t relation, idx_t variable) const {
@@ -400,16 +814,10 @@ idx_t MPFDataStats::BaseRelation(const MPFPlanNode &node) const {
 // Per table
 //===--------------------------------------------------------------------===//
 const vector<double> &MPFDataStats::Degrees(idx_t relation, idx_t variable) {
-	const auto slot = Slot(relation, variable);
-	auto &result = degrees[relation][slot];
+	auto &result = degrees[relation][Slot(relation, variable)];
 	if (result.empty()) {
-		const auto begin = MPFStatsClock::now();
-		result.assign(domain[variable], 0.0);
-		for (auto value : columns[relation][slot]) {
-			result[value] += 1;
-		}
-		table_elements += double(rows[relation]);
-		table_ms += MPFMsSince(begin);
+		auto &values = counts[relation][Slot(relation, variable)];
+		result.assign(values.begin(), values.end());
 	}
 	return result;
 }
@@ -417,9 +825,9 @@ const vector<double> &MPFDataStats::Degrees(idx_t relation, idx_t variable) {
 double MPFDataStats::BaseValues(idx_t relation, idx_t variable) {
 	auto &result = base_values[relation][Slot(relation, variable)];
 	if (result < 0) {
-		auto &counts = Degrees(relation, variable);
+		auto &values = counts[relation][Slot(relation, variable)];
 		const auto begin = MPFStatsClock::now();
-		result = double(std::count_if(counts.begin(), counts.end(), [](double c) { return c > 0; }));
+		result = double(std::count_if(values.begin(), values.end(), [](uint32_t c) { return c > 0; }));
 		table_ms += MPFMsSince(begin);
 	}
 	return result;
@@ -429,23 +837,13 @@ const MPFDataStats::Index &MPFDataStats::GetIndex(idx_t relation, idx_t variable
 	const auto slot = Slot(relation, variable);
 	auto &result = indexes[relation][slot];
 	if (!result) {
-		auto &counts = Degrees(relation, variable);
 		const auto begin = MPFStatsClock::now();
 		auto index = make_uniq<Index>();
-		index->offsets.assign(domain[variable] + 1, 0);
-		for (idx_t x = 0; x < domain[variable]; x++) {
-			index->offsets[x + 1] = index->offsets[x] + idx_t(counts[x]);
-		}
-		// In the order of the rows, as a stable sort
-		auto &keys = columns[relation][slot];
-		auto &others = columns[relation][1 - slot];
-		index->other.resize(keys.size());
-		vector<idx_t> fill(index->offsets.begin(), index->offsets.end() - 1);
-		for (idx_t i = 0; i < keys.size(); i++) {
-			index->other[fill[keys[i]]++] = others[i];
+		BuildIndex(relation, slot, *index);
+		if (!sorted[relation][slot]) {
+			table_elements += 2 * double(rows[relation]);
 		}
 		result = std::move(index);
-		table_elements += 2 * double(rows[relation]);
 		table_ms += MPFMsSince(begin);
 	}
 	return *result;
@@ -471,7 +869,14 @@ uint32_t MPFDataStats::NextMark() {
 
 double MPFDataStats::BaseDistinct(idx_t relation) {
 	auto &result = base_distinct[relation];
-	if (result < 0) {
+	if (result >= 0) {
+		return result;
+	}
+	if (pair_sorted[relation]) {
+		// Sorted by the pairs: a repeated pair is a row equal to the one before
+		result = double(rows[relation] - adjacent_repeats[relation]);
+		distinct_source[relation] = DistinctSource::SORTED;
+	} else if (options.exact_distinct) {
 		auto &index = GetIndex(relation, relation_variables[relation][0]);
 		const auto other = relation_variables[relation][1];
 		auto &seen = Marks(other);
@@ -488,8 +893,13 @@ double MPFDataStats::BaseDistinct(idx_t relation) {
 			}
 		}
 		result = count;
+		distinct_source[relation] = DistinctSource::EXACT;
 		table_elements += double(rows[relation]);
 		table_ms += MPFMsSince(begin);
+	} else {
+		// SPALM needs tables without repeated (row, col) pairs
+		result = double(rows[relation]);
+		distinct_source[relation] = DistinctSource::ROWS;
 	}
 	return result;
 }
@@ -506,28 +916,16 @@ const vector<double> &MPFDataStats::Marginal(idx_t lo, idx_t hi, idx_t side) {
 	if (entry != marginals.end()) {
 		return entry->second;
 	}
-	// The piece without its end table, then one pass over that table. References to the
-	// elements of an unordered_map stay valid when it grows.
-	idx_t table, end, link;
-	const vector<double> *rest;
-	if (side == 0) {
-		table = rel_at[lo];
-		end = var_at[lo];
-		link = var_at[lo + 1];
-		rest = &Marginal(lo + 1, hi, 0);
-	} else {
-		table = rel_at[hi];
-		end = var_at[hi + 1];
-		link = var_at[hi];
-		rest = &Marginal(lo, hi - 1, 1);
-	}
+	// Not computed up front (ComputeMarginals): the piece without its end table, then a pass
+	// over that table along its index. References to the elements of an unordered_map stay
+	// valid when it grows.
+	const auto table = side == 0 ? rel_at[lo] : rel_at[hi];
+	const auto end = side == 0 ? var_at[lo] : var_at[hi + 1];
+	auto &rest = side == 0 ? Marginal(lo + 1, hi, 0) : Marginal(lo, hi - 1, 1);
+	auto &index = GetIndex(table, end);
 	const auto begin = MPFStatsClock::now();
 	vector<double> result(domain[end], 0.0);
-	auto &ends = columns[table][Slot(table, end)];
-	auto &links = columns[table][Slot(table, link)];
-	for (idx_t i = 0; i < ends.size(); i++) {
-		result[ends[i]] += (*rest)[links[i]];
-	}
+	MPFGather(index.offsets.data(), index.other, rest.data(), result.data(), 0, result.size());
 	paths_elements += double(rows[table]);
 	paths_ms += MPFMsSince(begin);
 	return marginals.emplace(key, std::move(result)).first->second;
@@ -874,16 +1272,24 @@ string MPFDataStats::ToString(const vector<string> &relation_labels) const {
 	chain += " v" + to_string(var_at[relation_count]);
 	string result = "[mpf] data statistics: " + string(MPFStatsOptions::LevelName(level)) + " (" + options.ToString() +
 	                "), chain " + chain;
+	static constexpr const char *SOURCES[] = {"none", "sorted", "exact", "rows"};
 	for (idx_t r = 0; r < relation_count; r++) {
+		string order;
+		for (idx_t k = 0; k < 2; k++) {
+			if (sorted[r][k]) {
+				order += (order.empty() ? ", sorted by v" : " and v") + to_string(relation_variables[r][k]);
+			}
+		}
 		result += StringUtil::Format("\n[mpf] data of %s: rows %llu, v%llu %.17g values, v%llu %.17g values, "
-		                             "distinct pairs %.17g",
+		                             "distinct pairs %.17g (%s)%s",
 		                             relation_labels[r], rows[r], relation_variables[r][0], base_values[r][0],
-		                             relation_variables[r][1], base_values[r][1], base_distinct[r]);
+		                             relation_variables[r][1], base_values[r][1], base_distinct[r],
+		                             SOURCES[idx_t(distinct_source[r])], order);
 	}
 	result += StringUtil::Format("\n[mpf] data statistics time: scan %.3f ms, tables %.3f ms (%.17g elements), paths "
-	                             "%.3f ms (%.17g elements), sample %.3f ms (%.17g elements, %llu pieces)",
+	                             "%.3f ms (%.17g elements), sample %.3f ms (%.17g elements, %llu pieces), threads %llu",
 	                             scan_ms, table_ms, table_elements, paths_ms, paths_elements, sample_ms,
-	                             sample_elements, sampled_pieces);
+	                             sample_elements, sampled_pieces, threads);
 	return result;
 }
 
