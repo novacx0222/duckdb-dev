@@ -31,7 +31,14 @@ public:
 	//! Returns the operators below the root of the plan, which is the aggregate of
 	//! the query. An aggregate below can replace the columns that it reads, and it
 	//! also computes part of the product, so the aggregate of the query is rewritten.
+	//! If the root is an O, the operators end with a projection of the groups and the
+	//! product, which the aggregate reads; RemoveOmittedAggregates then drops it.
 	unique_ptr<LogicalOperator> Build(const MPFPlanNode &plan, LogicalAggregate &aggregate);
+	//! Replaces the aggregates of queries whose plan has an O root by what they read,
+	//! everywhere in the plan. The plan must be complete: operators above an aggregate
+	//! read its columns, and these change.
+	static unique_ptr<LogicalOperator> RemoveOmittedAggregates(unique_ptr<LogicalOperator> plan,
+	                                                           const vector<reference<LogicalAggregate>> &aggregates);
 
 private:
 	//! What a node outputs. Above an aggregate or a projection, a variable and the

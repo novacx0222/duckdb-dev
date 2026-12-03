@@ -37,6 +37,14 @@ int64_t MPFQuery::GetForcedPlan(ClientContext &context) {
 	return plan.GetValue<int64_t>();
 }
 
+MPFRootAggregate MPFQuery::GetRootAggregate(ClientContext &context) {
+	Value mode;
+	if (!context.TryGetCurrentSetting("mpf_root_aggregate", mode) || mode.IsNull()) {
+		return MPFRootAggregate::OMIT;
+	}
+	return StringUtil::Lower(mode.ToString()) == "keep" ? MPFRootAggregate::KEEP : MPFRootAggregate::OMIT;
+}
+
 //! Disjoint sets over consecutive indexes
 struct MPFDisjointSets {
 	vector<idx_t> parents;

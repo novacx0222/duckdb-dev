@@ -73,6 +73,9 @@ public:
 	unordered_set<idx_t> recursive_cte_indexes;
 	//! The aggregate directly above the plan being optimized, if there is one
 	optional_ptr<LogicalAggregate> mpf_aggregate;
+	//! The aggregates of MPF queries that their plan omits (SET mpf_root_aggregate = 'omit'),
+	//! shared by all optimizers of the query: the first one removes them at the end
+	shared_ptr<vector<reference<LogicalAggregate>>> mpf_omitted_aggregates;
 
 private:
 	//! Reports whether the plan below `mpf_aggregate` is an MPF query, and its candidate plans.

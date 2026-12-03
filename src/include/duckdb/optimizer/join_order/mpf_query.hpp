@@ -31,6 +31,12 @@ using mpf_set_t = uint64_t;
 //! SET mpf_planner, which the SPALM extension registers
 enum class MPFPlannerType : uint8_t { OFF, CS, CS_PLUS };
 
+//! SET mpf_root_aggregate, which the SPALM extension registers. OMIT (the default): a
+//! plan whose rows already differ on the groups, as the aggregates below prove, ends
+//! without the aggregate of the query (see MPFPlanEnumerator). KEEP: every plan ends
+//! with it, as up to v43.
+enum class MPFRootAggregate : uint8_t { KEEP, OMIT };
+
 //! A column that the query reads from a relation
 struct MPFColumn {
 	ColumnBinding binding;
@@ -85,6 +91,7 @@ struct MPFQuery {
 	static MPFPlannerType GetPlanner(ClientContext &context);
 	//! SET mpf_force_plan, which the SPALM extension registers, or -1 for no plan
 	static int64_t GetForcedPlan(ClientContext &context);
+	static MPFRootAggregate GetRootAggregate(ClientContext &context);
 	//! Reads the query from the aggregate above the join graph, which Build has
 	//! extracted. Returns nullptr and sets `reason` unless the query is an MPF.
 	static unique_ptr<MPFQuery> TryBuild(const LogicalAggregate &aggregate, QueryGraphManager &query_graph_manager,

@@ -2,6 +2,7 @@
 
 #include "duckdb/common/bit_utils.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -148,7 +149,7 @@ MPFPlanBuilder::Output MPFPlanBuilder::BuildNode(const MPFPlanNode &node) {
 }
 
 unique_ptr<LogicalOperator> MPFPlanBuilder::Build(const MPFPlanNode &plan, LogicalAggregate &aggregate) {
-	D_ASSERT(plan.type == MPFPlanNodeType::AGGREGATE);
+	D_ASSERT(plan.type == MPFPlanNodeType::AGGREGATE || plan.type == MPFPlanNodeType::OMITTED_AGGREGATE);
 	auto &query_sum = aggregate.expressions[0]->Cast<BoundAggregateExpression>();
 	sum = query_sum;
 	auto input = BuildNode(*plan.left);
@@ -158,7 +159,67 @@ unique_ptr<LogicalOperator> MPFPlanBuilder::Build(const MPFPlanNode &plan, Logic
 		column.binding = input.variables.at(query.FindVariable(column.binding)).binding;
 	}
 	query_sum.children[0] = BuildProduct(input.values);
-	return std::move(input.op);
+	if (plan.type == MPFPlanNodeType::AGGREGATE) {
+		return std::move(input.op);
+	}
+
+	// An O root: a projection computes the groups and the product, and the aggregate
+	// of the query reads them. With one row per group it merges nothing, and
+	// RemoveOmittedAggregates replaces it by the projection once the whole plan is there.
+	const auto table_index = optimizer.binder.GenerateTableIndex();
+	vector<unique_ptr<Expression>> select_list;
+	for (auto &group : aggregate.groups) {
+		select_list.push_back(group->Copy());
+		group->Cast<BoundColumnRefExpression>().binding = ColumnBinding(table_index, select_list.size() - 1);
+	}
+	const auto product_type = query_sum.children[0]->return_type;
+	select_list.push_back(std::move(query_sum.children[0]));
+	query_sum.children[0] = make_uniq<BoundColumnRefExpression>("product", product_type,
+	                                                            ColumnBinding(table_index, select_list.size() - 1));
+	auto projection = make_uniq<LogicalProjection>(table_index, std::move(select_list));
+	projection->children.push_back(std::move(input.op));
+	return std::move(projection);
+}
+
+//! Replaces each of the aggregates by its child, and notes which columns of the child
+//! the operators above read instead
+static unique_ptr<LogicalOperator> RemoveAggregates(unique_ptr<LogicalOperator> op,
+                                                    const vector<reference<LogicalAggregate>> &aggregates,
+                                                    vector<ReplacementBinding> &replacements, idx_t &removed) {
+	for (auto &child : op->children) {
+		child = RemoveAggregates(std::move(child), aggregates, replacements, removed);
+	}
+	for (auto &entry : aggregates) {
+		auto &aggregate = entry.get();
+		if (&aggregate != op.get()) {
+			continue;
+		}
+		for (idx_t i = 0; i < aggregate.groups.size(); i++) {
+			replacements.emplace_back(ColumnBinding(aggregate.group_index, i),
+			                          aggregate.groups[i]->Cast<BoundColumnRefExpression>().binding);
+		}
+		auto &query_sum = aggregate.expressions[0]->Cast<BoundAggregateExpression>();
+		replacements.emplace_back(ColumnBinding(aggregate.aggregate_index, 0),
+		                          query_sum.children[0]->Cast<BoundColumnRefExpression>().binding);
+		removed++;
+		return std::move(op->children[0]);
+	}
+	return op;
+}
+
+unique_ptr<LogicalOperator>
+MPFPlanBuilder::RemoveOmittedAggregates(unique_ptr<LogicalOperator> plan,
+                                        const vector<reference<LogicalAggregate>> &aggregates) {
+	// An aggregate that stays is still right, since it reads the projection: it only
+	// merges nothing
+	vector<ReplacementBinding> replacements;
+	idx_t removed = 0;
+	plan = RemoveAggregates(std::move(plan), aggregates, replacements, removed);
+	D_ASSERT(removed == aggregates.size());
+	ColumnBindingReplacer replacer;
+	replacer.replacement_bindings = std::move(replacements);
+	replacer.VisitOperator(*plan);
+	return plan;
 }
 
 } // namespace duckdb

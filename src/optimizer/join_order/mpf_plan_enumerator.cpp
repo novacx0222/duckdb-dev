@@ -6,6 +6,7 @@
 #include "duckdb/common/string_util.hpp"
 
 #include <cmath>
+#include <tuple>
 
 namespace duckdb {
 
@@ -28,15 +29,17 @@ static idx_t MPFSetSize(mpf_set_t set) {
 }
 
 MPFPlanEnumerator::MPFPlanEnumerator(const MPFQuery &query, MPFPlannerType planner, MPFCostOptions cost_options,
-                                     unique_ptr<MPFDataStats> data_stats)
-    : query(query), planner(planner), cost_options(std::move(cost_options)), data_stats(std::move(data_stats)) {
+                                     unique_ptr<MPFDataStats> data_stats, MPFRootAggregate root_aggregate)
+    : query(query), planner(planner), cost_options(std::move(cost_options)), data_stats(std::move(data_stats)),
+      root_aggregate(root_aggregate) {
 }
 
 const MPFPlanNode &MPFPlanEnumerator::AddNode(MPFPlanNodeType type, mpf_set_t relations, mpf_set_t output_variables,
                                               idx_t value_columns, idx_t matmul_regions,
                                               optional_ptr<const MPFPlanNode> left,
                                               optional_ptr<const MPFPlanNode> right, string description,
-                                              vector<mpf_set_t> unique_keys, bool is_matmul) {
+                                              vector<mpf_set_t> unique_keys, vector<mpf_set_t> aggregate_keys,
+                                              bool is_matmul) {
 	mpf_set_t future_variables = 0;
 	for (idx_t i = 0; i < relation_variables.size(); i++) {
 		if (!(relations & MPFSetOf(i))) {
@@ -51,6 +54,7 @@ const MPFPlanNode &MPFPlanEnumerator::AddNode(MPFPlanNodeType type, mpf_set_t re
 	node->value_columns = value_columns;
 	node->matmul_regions = matmul_regions;
 	node->unique_keys = std::move(unique_keys);
+	node->aggregate_keys = std::move(aggregate_keys);
 	node->left = left;
 	node->right = right;
 	node->description = std::move(description);
@@ -72,14 +76,19 @@ string MPFPlanEnumerator::VariablesToString(mpf_set_t variables) const {
 	return "[" + StringUtil::Join(names, ",") + "]";
 }
 
-//! Whether the rows of the node differ on these variables
-static bool HasUniqueKeyIn(const MPFPlanNode &node, mpf_set_t variables) {
-	for (auto &key : node.unique_keys) {
+//! Whether one of the keys is in these variables
+static bool HasKeyIn(const vector<mpf_set_t> &keys, mpf_set_t variables) {
+	for (auto &key : keys) {
 		if (!(key & ~variables)) {
 			return true;
 		}
 	}
 	return false;
+}
+
+//! Whether the rows of the node differ on these variables
+static bool HasUniqueKeyIn(const MPFPlanNode &node, mpf_set_t variables) {
+	return HasKeyIn(node.unique_keys, variables);
 }
 
 //! A superset of a key is a key too, so it says nothing
@@ -114,49 +123,59 @@ const MPFPlanNode &MPFPlanEnumerator::AddScan(idx_t relation_id) {
 			unique_keys.push_back(relation_variables[relation_id]);
 		}
 	}
+	// Whatever the hints say, a table can repeat rows
 	return AddNode(MPFPlanNodeType::SCAN, MPFSetOf(relation_id), relation_variables[relation_id],
 	               query.relations[relation_id].measures.size(), 0, nullptr, nullptr,
-	               "S(" + relation_labels[relation_id] + ")", KeepMinimalKeys(unique_keys));
+	               "S(" + relation_labels[relation_id] + ")", KeepMinimalKeys(unique_keys), vector<mpf_set_t>());
+}
+
+//! A row of the join is a pair of rows, so two keys together are a key. If the
+//! join variables have a key of one side, a row of the other side matches at most
+//! once, so the keys of that side stay keys.
+static vector<mpf_set_t> JoinKeys(const vector<mpf_set_t> &left_keys, const vector<mpf_set_t> &right_keys,
+                                  mpf_set_t join_variables) {
+	vector<mpf_set_t> keys;
+	for (auto &left_key : left_keys) {
+		for (auto &right_key : right_keys) {
+			keys.push_back(left_key | right_key);
+		}
+	}
+	if (HasKeyIn(right_keys, join_variables)) {
+		keys.insert(keys.end(), left_keys.begin(), left_keys.end());
+	}
+	if (HasKeyIn(left_keys, join_variables)) {
+		keys.insert(keys.end(), right_keys.begin(), right_keys.end());
+	}
+	return KeepMinimalKeys(keys);
 }
 
 const MPFPlanNode &MPFPlanEnumerator::AddJoin(const MPFPlanNode &left, const MPFPlanNode &right) {
 	const auto &first = left.description < right.description ? left.description : right.description;
 	const auto &second = left.description < right.description ? right.description : left.description;
 
-	// A row of the join is a pair of rows, so two keys together are a key. If the
-	// join variables have a key of one side, a row of the other side matches at most
-	// once, so the keys of that side stay keys.
 	const auto join_variables = left.output_variables & right.output_variables;
-	vector<mpf_set_t> unique_keys;
-	for (auto &left_key : left.unique_keys) {
-		for (auto &right_key : right.unique_keys) {
-			unique_keys.push_back(left_key | right_key);
-		}
-	}
-	if (HasUniqueKeyIn(right, join_variables)) {
-		unique_keys.insert(unique_keys.end(), left.unique_keys.begin(), left.unique_keys.end());
-	}
-	if (HasUniqueKeyIn(left, join_variables)) {
-		unique_keys.insert(unique_keys.end(), right.unique_keys.begin(), right.unique_keys.end());
-	}
-
-	return AddNode(
-	    MPFPlanNodeType::JOIN, left.relations | right.relations, left.output_variables | right.output_variables,
-	    left.value_columns + right.value_columns, left.matmul_regions + right.matmul_regions, &left, &right,
-	    "J" + VariablesToString(join_variables) + "(" + first + " " + second + ")", KeepMinimalKeys(unique_keys));
+	return AddNode(MPFPlanNodeType::JOIN, left.relations | right.relations,
+	               left.output_variables | right.output_variables, left.value_columns + right.value_columns,
+	               left.matmul_regions + right.matmul_regions, &left, &right,
+	               "J" + VariablesToString(join_variables) + "(" + first + " " + second + ")",
+	               JoinKeys(left.unique_keys, right.unique_keys, join_variables),
+	               JoinKeys(left.aggregate_keys, right.aggregate_keys, join_variables));
 }
 
 const MPFPlanNode &MPFPlanEnumerator::AddProject(MPFPlanNodeType type, const string &name, const MPFPlanNode &child) {
 	// No rows are merged, so the other variables can go, and the keys without them stay
-	vector<mpf_set_t> unique_keys;
-	for (auto &key : child.unique_keys) {
-		if (!(key & ~child.required_variables)) {
-			unique_keys.push_back(key);
+	auto keys_kept = [&](const vector<mpf_set_t> &keys) {
+		vector<mpf_set_t> result;
+		for (auto &key : keys) {
+			if (!(key & ~child.required_variables)) {
+				result.push_back(key);
+			}
 		}
-	}
+		return result;
+	};
 	return AddNode(type, child.relations, child.required_variables, 1, child.matmul_regions, &child, nullptr,
 	               name + VariablesToString(child.required_variables) + "(" + child.description + ")",
-	               std::move(unique_keys));
+	               keys_kept(child.unique_keys), keys_kept(child.aggregate_keys));
 }
 
 const MPFPlanNode &MPFPlanEnumerator::ProjectValues(const MPFPlanNode &side) {
@@ -190,14 +209,29 @@ const MPFPlanNode &MPFPlanEnumerator::AddAggregate(const MPFPlanNode &child) {
 			input = AddJoin(left, right);
 		}
 	}
+	// The groups are a key whether DuckDB or SPALM computes the aggregate: SPALM emits
+	// one entry per cell of the result
 	return AddNode(MPFPlanNodeType::AGGREGATE, child.relations, child.required_variables, 1,
 	               input.get().matmul_regions + (is_matmul ? 1 : 0), input.get(), nullptr,
 	               "A" + VariablesToString(child.required_variables) + "(" + input.get().description + ")",
-	               query.has_hints ? vector<mpf_set_t> {child.required_variables} : vector<mpf_set_t>(), is_matmul);
+	               query.has_hints ? vector<mpf_set_t> {child.required_variables} : vector<mpf_set_t>(),
+	               vector<mpf_set_t> {child.required_variables}, is_matmul);
 }
 
 const MPFPlanNode &MPFPlanEnumerator::AddAggregateOrOmit(const MPFPlanNode &child) {
 	if (HasUniqueKeyIn(child, child.required_variables)) {
+		return AddProject(MPFPlanNodeType::OMITTED_AGGREGATE, "O", child);
+	}
+	return AddAggregate(child);
+}
+
+const MPFPlanNode &MPFPlanEnumerator::AddRoot(const MPFPlanNode &child) {
+	// One row per group, so the SUM of a group is its product, and the plan can end
+	// with only that. Keys from hints cannot drop it: if one is wrong, the groups
+	// with more rows would come out as several rows instead of their sum. Without
+	// groups, the SUM has a row even when there are no rows below.
+	if (root_aggregate == MPFRootAggregate::OMIT && child.required_variables &&
+	    HasKeyIn(child.aggregate_keys, child.required_variables)) {
 		return AddProject(MPFPlanNodeType::OMITTED_AGGREGATE, "O", child);
 	}
 	return AddAggregate(child);
@@ -456,11 +490,20 @@ void MPFPlanEnumerator::Prune(vector<reference<const MPFPlanNode>> &set_plans, b
 	if (!cost_options.Prunes()) {
 		return;
 	}
-	map<pair<mpf_set_t, vector<mpf_set_t>>, vector<reference<const MPFPlanNode>>> classes;
+	// With an O root possible, the aggregate keys decide whether a parent can drop the
+	// aggregate of the query, so they are part of the class
+	const auto with_aggregate_keys = root_aggregate == MPFRootAggregate::OMIT;
+	map<std::tuple<mpf_set_t, vector<mpf_set_t>, vector<mpf_set_t>>, vector<reference<const MPFPlanNode>>> classes;
 	for (auto &node : set_plans) {
 		auto keys = node.get().unique_keys;
 		std::sort(keys.begin(), keys.end());
-		classes[make_pair(node.get().output_variables, std::move(keys))].push_back(node);
+		vector<mpf_set_t> aggregate_keys;
+		if (with_aggregate_keys) {
+			aggregate_keys = node.get().aggregate_keys;
+			std::sort(aggregate_keys.begin(), aggregate_keys.end());
+		}
+		classes[std::make_tuple(node.get().output_variables, std::move(keys), std::move(aggregate_keys))].push_back(
+		    node);
 	}
 	vector<reference<const MPFPlanNode>> kept;
 	for (auto &entry : classes) {
@@ -587,12 +630,16 @@ bool MPFPlanEnumerator::Solve(string &reason) {
 	}
 
 	for (auto &plan : set_plans[all_relations]) {
-		plans.push_back(AddAggregate(plan));
+		plans.push_back(AddRoot(plan));
 	}
 	complete_plans_seen = plans.size();
 	Prune(plans, true);
-	std::sort(plans.begin(), plans.end(),
-	          [](const MPFPlanNode &left, const MPFPlanNode &right) { return left.description < right.description; });
+	// Every root is A or O with the groups of the query, and the child of an O is
+	// what the A would have, so without the first letter the order is that of
+	// mpf_root_aggregate 'keep'
+	std::sort(plans.begin(), plans.end(), [](const MPFPlanNode &left, const MPFPlanNode &right) {
+		return left.description.compare(1, string::npos, right.description, 1, string::npos) < 0;
+	});
 	return true;
 }
 

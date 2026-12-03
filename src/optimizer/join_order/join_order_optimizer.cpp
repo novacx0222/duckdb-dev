@@ -8,6 +8,7 @@
 #include "duckdb/optimizer/join_order/cost_model.hpp"
 #include "duckdb/optimizer/join_order/mpf_data_stats.hpp"
 #include "duckdb/optimizer/join_order/mpf_hints.hpp"
+#include "duckdb/optimizer/join_order/mpf_plan_builder.hpp"
 #include "duckdb/optimizer/join_order/mpf_plan_enumerator.hpp"
 #include "duckdb/optimizer/join_order/mpf_query.hpp"
 #include "duckdb/optimizer/join_order/plan_enumerator.hpp"
@@ -19,7 +20,8 @@
 namespace duckdb {
 
 JoinOrderOptimizer::JoinOrderOptimizer(Optimizer &optimizer)
-    : optimizer(optimizer), context(optimizer.context), query_graph_manager(context), depth(1) {
+    : optimizer(optimizer), context(optimizer.context), query_graph_manager(context), depth(1),
+      mpf_omitted_aggregates(make_shared_ptr<vector<reference<LogicalAggregate>>>()) {
 }
 
 JoinOrderOptimizer JoinOrderOptimizer::CreateChildOptimizer() {
@@ -28,6 +30,7 @@ JoinOrderOptimizer JoinOrderOptimizer::CreateChildOptimizer() {
 	child_optimizer.delim_scan_stats = delim_scan_stats;
 	child_optimizer.depth = depth + 1;
 	child_optimizer.recursive_cte_indexes = recursive_cte_indexes;
+	child_optimizer.mpf_omitted_aggregates = mpf_omitted_aggregates;
 	return child_optimizer;
 }
 
@@ -60,6 +63,9 @@ unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(unique_ptr<LogicalOpera
 	if (mpf_plan) {
 		new_logical_plan =
 		    query_graph_manager.ReconstructMPF(std::move(plan), optimizer, *mpf_query, *mpf_plan, *mpf_aggregate);
+		if (mpf_plan->type == MPFPlanNodeType::OMITTED_AGGREGATE) {
+			mpf_omitted_aggregates->push_back(*mpf_aggregate);
+		}
 	} else if (reorderable) {
 		// query graph now has filters and relations
 		auto cost_model = CostModel(query_graph_manager);
@@ -99,6 +105,12 @@ unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(unique_ptr<LogicalOpera
 		new_logical_plan->SetEstimatedCardinality(3);
 	}
 
+	if (depth == 1 && !mpf_omitted_aggregates->empty()) {
+		// Only the first optimizer has the whole plan, with the operators that read the aggregates
+		new_logical_plan =
+		    MPFPlanBuilder::RemoveOmittedAggregates(std::move(new_logical_plan), *mpf_omitted_aggregates);
+		mpf_omitted_aggregates->clear();
+	}
 	return new_logical_plan;
 }
 
@@ -120,7 +132,7 @@ static unique_ptr<MPFDataStats> LoadMPFDataStats(ClientContext &context, const M
 		auto use_full = predicted <= options.max_ms;
 		auto why = StringUtil::Format("%s %g ms", use_full ? "<=" : ">", options.max_ms);
 		if (!use_full && options.gate > 0) {
-			MPFPlanEnumerator enumerator(query, planner, cost_options);
+			MPFPlanEnumerator enumerator(query, planner, cost_options, nullptr, MPFQuery::GetRootAggregate(context));
 			if (enumerator.Solve(reason) && !enumerator.Plans().empty()) {
 				const auto cheapest = enumerator.Plans()[enumerator.Cheapest()].get().cost;
 				use_full = predicted <= options.gate * cheapest;
@@ -167,7 +179,8 @@ optional_ptr<const MPFPlanNode> JoinOrderOptimizer::ChooseMPFPlan(bool reorderab
 	if (stats_options.level != MPFStatsLevel::OFF) {
 		data_stats = LoadMPFDataStats(context, *query, planner, cost_options, stats_options);
 	}
-	enumerator = make_uniq<MPFPlanEnumerator>(*query, planner, cost_options, std::move(data_stats));
+	enumerator = make_uniq<MPFPlanEnumerator>(*query, planner, cost_options, std::move(data_stats),
+	                                          MPFQuery::GetRootAggregate(context));
 	if (!enumerator->Solve(reason)) {
 		Printer::Print("[mpf] not enumerated: " + reason);
 		return nullptr;

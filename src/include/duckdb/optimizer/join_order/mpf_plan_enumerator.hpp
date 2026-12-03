@@ -37,6 +37,10 @@ struct MPFPlanNode {
 	//! The sets of variables that the rows of this node differ on, which hints start.
 	//! An aggregate makes its groups a key, with or without hints.
 	vector<mpf_set_t> unique_keys;
+	//! The keys that the aggregates below make, with or without hints. Unlike the keys
+	//! of hints, which the user writes, they always hold, so they alone can drop the
+	//! aggregate of the query (SET mpf_root_aggregate = 'omit').
+	vector<mpf_set_t> aggregate_keys;
 	//! The only child of a Project or an (omitted) Aggregate is `left`
 	optional_ptr<const MPFPlanNode> left;
 	optional_ptr<const MPFPlanNode> right;
@@ -66,17 +70,25 @@ struct MPFPlanNode {
 //! and MatMuls are possible above, and an aggregate above can be omitted for all or
 //! for none. So whether a subplan has aggregated is part of its class: an aggregate
 //! drops variables (and row numbers) and makes its groups a key. What else differs
-//! within a class is the cost and the rows, which the rank combines.
+//! within a class is the cost and the rows, which the rank combines. With
+//! root_aggregate OMIT, the keys of the aggregates below are part of the class too.
+//!
+//! The root of a plan is the aggregate of the query, or with root_aggregate OMIT, an
+//! O when the aggregates below already make the rows differ on the groups: all the
+//! variables that are summed out are summed out below, and the last joins only match
+//! rows one to one, so every group has one row.
 class MPFPlanEnumerator {
 public:
 	//! With data_stats, the estimates come from the data of the relations (SET mpf_stats)
 	MPFPlanEnumerator(const MPFQuery &query, MPFPlannerType planner, MPFCostOptions cost_options = MPFCostOptions(),
-	                  unique_ptr<MPFDataStats> data_stats = nullptr);
+	                  unique_ptr<MPFDataStats> data_stats = nullptr,
+	                  MPFRootAggregate root_aggregate = MPFRootAggregate::OMIT);
 
 	//! Returns false and sets `reason` if the query has too many plans to keep
 	bool Solve(string &reason);
 	//! The complete plans, sorted by description, so that a query always gets the
-	//! same numbering
+	//! same numbering. An O root sorts like the A it replaces, so a plan has the same
+	//! number with mpf_root_aggregate 'keep' and 'omit'.
 	const vector<reference<const MPFPlanNode>> &Plans() const {
 		return plans;
 	}
@@ -94,7 +106,7 @@ private:
 	const MPFPlanNode &AddNode(MPFPlanNodeType type, mpf_set_t relations, mpf_set_t output_variables,
 	                           idx_t value_columns, idx_t matmul_regions, optional_ptr<const MPFPlanNode> left,
 	                           optional_ptr<const MPFPlanNode> right, string description, vector<mpf_set_t> unique_keys,
-	                           bool is_matmul = false);
+	                           vector<mpf_set_t> aggregate_keys, bool is_matmul = false);
 	const MPFPlanNode &AddScan(idx_t relation_id);
 	const MPFPlanNode &AddJoin(const MPFPlanNode &left, const MPFPlanNode &right);
 	const MPFPlanNode &AddProject(MPFPlanNodeType type, const string &name, const MPFPlanNode &child);
@@ -102,6 +114,9 @@ private:
 	//! Adds the aggregate above `child`; if it is not the root of a plan, and the rows
 	//! of the child differ on the groups, only its product remains
 	const MPFPlanNode &AddAggregateOrOmit(const MPFPlanNode &child);
+	//! The root above a join of all relations: the aggregate of the query, or an O if
+	//! root_aggregate is OMIT and the aggregate keys of the child are in the groups
+	const MPFPlanNode &AddRoot(const MPFPlanNode &child);
 	//! A side of a MatMul must have one value column
 	const MPFPlanNode &ProjectValues(const MPFPlanNode &side);
 	//! Keeps a node of the relation set, and the aggregate above it if there can be one
@@ -138,6 +153,7 @@ private:
 	MPFPlannerType planner;
 	MPFCostOptions cost_options;
 	unique_ptr<MPFDataStats> data_stats;
+	MPFRootAggregate root_aggregate;
 	mpf_set_t all_relations = 0;
 	//! The variables of the GROUP BY
 	mpf_set_t query_variables = 0;
